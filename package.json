@@ -1,0 +1,31 @@
+{
+  "name": "create-neev",
+  "version": "0.1.0",
+  "description": "Start any project on a solid engineering baseline: decisions, docs, skills, hooks and CI for Claude Code, Codex, OpenCode and Pi.",
+  "type": "module",
+  "bin": {
+    "create-neev": "bin/neev.mjs",
+    "neev": "bin/neev.mjs"
+  },
+  "files": [
+    "bin",
+    "lib",
+    "runtime",
+    "skills",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "license": "MIT",
+  "author": "Amit Chavan",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nerdyator/neev.git"
+  },
+  "homepage": "https://github.com/nerdyator/neev#readme",
+  "bugs": "https://github.com/nerdyator/neev/issues"
+}

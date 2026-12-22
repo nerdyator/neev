@@ -1,0 +1,108 @@
+#!/usr/bin/env node
+// Neev guard: looks at a coding agent's tool call before it runs and stops the ones that break a rule.
+// Claude Code and Codex run this file as a hook (JSON on stdin, exit 2 = blocked).
+// OpenCode and Pi import evaluate() from their plugin.
+// It is a guardrail, not a security boundary: the git hooks and CI stay the real gate.
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, realpathSync, readFileSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { ROOT, contentFindings, loadConfig } from './check.mjs';
+
+const real = (p) => { try { return realpathSync(p); } catch { const up = dirname(p); return up === p ? p : join(real(up), basename(p)); } };
+// The rules themselves. Agents may read these files but not change them.
+const PROTECTED = /(?:^|\/)(\.neev\/(?!answers)|\.githooks\/|\.claude\/settings(\.local)?\.json$|\.codex\/(hooks\.json|config\.toml)$|\.opencode\/plugins\/neev\.js$|\.pi\/extensions\/neev\.ts$)/;
+const PROTECTED_IN_SHELL = /\.neev\/|\.githooks|\.claude\/settings|\.codex\/(?:hooks|config)|\.opencode\/plugins\/neev|\.pi\/extensions\/neev/;
+const ENV_PATH = /(^|\/)\.env(\.(?!example\b|sample\b|template\b|dist\b)[\w-]+)*$/;
+const ENV_IN_SHELL = /(?:^|[\s'"=<(/])\.env(?!\.(?:example|sample|template|dist)\b)(?:\.[\w-]+)?(?=$|[\s'"|;&)>])/;
+
+const COMMANDS = [
+  [/\bgit\b[^|;&\n]*\b(?:commit|push|merge)\b[^|;&\n]*\s--no-verify\b/, 'This skips the checks.', 'Fix what the check reports, then commit normally. If the check is wrong, tell the person.'],
+  [/\bcore\.hooksPath\b|\bHUSKY=0\b/i, 'This turns the git hooks off.', 'Leave the hooks on. A person can change them.'],
+  [/\bgit\b[^|;&\n]*\bpush\b(?=[^|;&\n]*(?:\s--force(?!-with-lease)\b|\s-[a-zA-Z]*f\b|\s\+\S))/, 'A force push can erase other people\'s work.', 'Use --force-with-lease on your own branch, or ask the person.'],
+  [/\bgit\b[^|;&\n]*\bpush\b[^|;&\n]*[\s:](?:main|master|production)(?=\s|$|[|;&])/, 'This pushes straight to a protected branch.', 'Push a branch and open a pull request.'],
+  [/\b(?:DROP\s+(?:DATABASE|SCHEMA|TABLE)|TRUNCATE)\b/i, 'This destroys data.', 'Write a migration that follows expand, migrate, contract, and let a person run it.', /\b(?:psql|mysql|mariadb|sqlite3|mongosh?|sqlcmd|cockroach|supabase|wrangler|clickhouse(?:-client)?)\b/],
+  [/\bDELETE\s+FROM\b(?![\s\S]*\bWHERE\b)/i, 'This deletes every row.', 'Soft-delete the rows you mean, with a WHERE clause.', /\b(?:psql|mysql|mariadb|sqlite3|sqlcmd|cockroach|supabase|wrangler|clickhouse(?:-client)?)\b/],
+  [/\b(?:terraform|tofu|terragrunt|pulumi|cdk|sst)\b[^|;&\n]*\s(?:destroy|remove)\b|\b(?:terraform|tofu|terragrunt)\b[^|;&\n]*\bapply\b[^|;&\n]*-auto-approve/, 'This changes or destroys infrastructure without review.', 'Run a plan and show it to the person.'],
+  [/\bkubectl\b[^|;&\n]*\bdelete\b[^|;&\n]*\b(?:ns|namespace|namespaces|pv|pvc|crd)\b|\bhelm\b[^|;&\n]*\s(?:uninstall|delete)\b/, 'This removes running infrastructure.', 'Ask the person to do this.'],
+  [/\bprisma\s+(?:migrate\s+reset|db\s+push\b[^|;&\n]*--(?:force-reset|accept-data-loss))|\b(?:rails|rake)\s+db:(?:drop|reset)|\bartisan\s+(?:migrate:(?:fresh|reset)|db:wipe)|\bmanage\.py\s+flush\b|\bsupabase\s+db\s+reset\b/, 'This wipes the database.', 'If it is a throwaway local database, ask the person to run it.'],
+];
+
+const segments = (c) => c.split(/&&|\|\||[;|\n]/).map((x) => x.trim()).filter(Boolean);
+const words = (seg) => (seg.match(/(?:"[^"]*"|'[^']*'|[^\s"'])+/g) ?? []).map((w) => w.replace(/["']/g, ''));
+const WIDE = /^(?:\/|~|\$HOME|\$\{HOME\}|\.{1,2}|\*|\.git)(?:\/)?\*?$/;
+function wordRules(seg) {
+  const w = words(seg); while (/^(?:sudo|env|command|time|\w+=.*)$/.test(w[0] ?? '')) w.shift();
+  if (w[0] === 'git' && w.includes('commit') && w.slice(w.indexOf('commit') + 1).some((x) => /^-[a-zA-Z]*n[a-zA-Z]*$/.test(x))) return ['This skips the checks (-n means --no-verify).', 'Commit without -n.'];
+  if (w[0] === 'rm' && w.some((x) => /^-[a-zA-Z]*[rR]|^--recursive$/.test(x)) && w.slice(1).some((x) => WIDE.test(x))) return ['This deletes far more than one task needs.', 'Delete specific files by name.'];
+  const shown = seg.replace(/--env-file[=\s]+\S+/g, '').replace(/(?:^|\s)(?:source|\.)\s+\S*\.env\S*/g, '');
+  if (ENV_IN_SHELL.test(shown) && !/\.(?:git|docker)ignore\b/.test(seg) && !/^(?:ls|test|\[|echo(?!.*>)|git\s+(?:check-ignore|status|rm\s+(?:-\S+\s+)*--cached)|cp\s+\S*\.env\.(?:example|sample|template))(?=\s|$)/.test(seg)) return ['Environment files hold secrets.', 'Read .env.example for the names. Ask the person if you need a value set.'];
+  return null;
+}
+
+/** Turn any harness's tool call into { command, writes: [{path, text}], reads: [path] }. */
+export function normalise(input) {
+  const i = input && typeof input === 'object' ? input : {}; const out = { command: '', writes: [], reads: [] };
+  const patch = [i.patchText, i.patch, i.command, i.input].find((v) => typeof v === 'string' && v.includes('*** Begin Patch'));
+  if (patch) {
+    let cur = null;
+    for (const l of patch.split('\n')) {
+      const m = /^\*\*\* (?:Add|Update|Delete) File: (.+)$/.exec(l.trim()) ?? /^\*\*\* Move to: (.+)$/.exec(l.trim());
+      if (m) out.writes.push((cur = { path: m[1].trim(), text: '' })); else if (cur && l.startsWith('+')) cur.text += l.slice(1) + '\n';
+    }
+    return out;
+  }
+  const cmd = i.command ?? i.cmd ?? i.script; if (cmd) { out.command = Array.isArray(cmd) ? cmd.join(' ') : String(cmd); return out; }
+  const path = i.file_path ?? i.filePath ?? i.path ?? i.notebook_path; if (typeof path !== 'string') return out;
+  const texts = [i.content, i.new_string, i.newString, i.new_source, i.newText, ...(Array.isArray(i.edits) ? i.edits.flatMap((e) => [e.new_string, e.newString, e.newText]) : [])].filter((t) => typeof t === 'string');
+  if (texts.length || 'edits' in i || 'old_string' in i || 'oldString' in i) out.writes.push({ path, text: texts.join('\n') }); else out.reads.push(path);
+  return out;
+}
+
+/** @returns {{block: boolean, reason?: string}} */
+export function evaluate(input, { root = ROOT, cwd = root } = {}) {
+  const { command, writes, reads } = normalise(input); const no = (why, fix) => ({ block: true, reason: `Neev stopped this. ${why} ${fix}` });
+  const local = (p) => { const abs = isAbsolute(p) ? p : resolve(cwd, p); const r = relative(real(root), real(abs)); return (r.startsWith('..') ? relative(root, abs) : r).replaceAll('\\', '/'); };
+
+  if (command) {
+    // Text in a commit message or a printed string is not a command.
+    const sql = /\b(?:psql|mysql|mariadb|sqlite3)\b/.test(command);
+    const bare = command.replace(/<<-?\s*(['"]?)(\w+)\1([^\n]*)\n[\s\S]*?\n\s*\2\b/g, (m, _q, _w, rest) => (sql ? m : ` ${rest}`)).replace(/(\s(?:-[a-zA-Z]*m|--message|--body|--title)[=\s]*)("(?:[^"\\]|\\.)*"|'[^']*')/g, '$1MSG');
+    for (const [re, why, fix, only] of COMMANDS) if (re.test(bare) && (!only || only.test(bare))) return no(why, fix);
+    if (PROTECTED_IN_SHELL.test(bare) && /(?:>|\btee\b|\bsed\b[^|;&]*\s-i|\bperl\b[^|;&]*\s-[a-z]*i|\b(?:rm|mv|cp|ln|chmod|truncate|install)\s|\bgit\s+(?:rm|mv|checkout|restore)\b)/.test(bare.replace(/2>&1|[12]?>\s*\/dev\/null/g, ''))) return no('This changes the project\'s own rules.', 'Explain to the person what should change and why, and let them do it.');
+    for (const seg of segments(bare)) { const hit = wordRules(seg); if (hit) return no(...hit); }
+    return { block: false };
+  }
+
+  for (const p of reads) if (ENV_PATH.test(local(p))) return no('Environment files hold secrets.', 'Read .env.example for the names.');
+  if (!writes.length) return { block: false };
+  const cfg = loadConfig(root);
+  for (const w of writes) {
+    const path = local(w.path);
+    if (PROTECTED.test(path)) return no(`${path} is part of the project's own rules.`, 'Explain to the person what should change and why, and let them edit it.');
+    if (ENV_PATH.test(path)) return no('Environment files hold secrets.', 'Add the variable name to .env.example and ask the person to set the value.');
+    if (/neev:allow\s+[a-z-]+/i.test(w.text) && !/\.mdx?$/.test(path)) return no('Only a person can add a neev:allow exception.', 'Fix the code instead, or tell the person why an exception is needed.');
+    const added = w.text.split('\n').map((text, n) => ({ line: n + 1, text }));
+    const hit = contentFindings({ path, added }, cfg).find((f) => cfg.checks[f.check] === 'block');
+    if (hit) return no(`${path}: ${hit.message}`, hit.fix);
+  }
+  return { block: false };
+}
+
+if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.url))) {
+  try {
+    const call = JSON.parse(readFileSync(0, 'utf8') || '{}');
+    if (call.hook_event_name === 'Stop') {
+      // One pass only: if the agent was already sent back once, let it stop and report.
+      let top = ROOT; try { top = execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: call.cwd ?? ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch { /* not a repo yet */ }
+      const file = join(top, '.neev/check.mjs'); // the worktree the agent is in, which may not be this one
+      if (!call.stop_hook_active && existsSync(file)) {
+        const run = spawnSync(process.execPath, [file, '--working'], { encoding: 'utf8' });
+        if (run.status === 1) { console.error(`Not finished yet. Fix the BLOCK items, or explain to the person why you cannot.\n${run.stdout}`); process.exitCode = 2; }
+      }
+    } else {
+      const res = evaluate(call.tool_input, { cwd: call.cwd ?? ROOT });
+      if (res.block) { console.error(res.reason); process.exitCode = 2; }
+    }
+  } catch (e) { console.error(`Neev guard could not run, so this call was not checked: ${e.message}`); process.exitCode = 1; }
+}
