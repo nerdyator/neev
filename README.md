@@ -7,11 +7,14 @@ It does not choose or install a language or framework. It needs Node.js 20 or ne
 ## Use it
 
 ```sh
-npx github:nerdyator/neev init my-app     # run it once
-npm install -g github:nerdyator/neev      # or install it, so `neev` works everywhere
+npx create-neev@latest init my-app     # run it once
+npm create neev@latest my-app          # the same thing
+npm install -g create-neev             # or install it, so `neev` works everywhere
 ```
 
-It is not on npm yet, so do not run `npx create-neev`: until we publish that name, anyone could.
+With `npm create`, put `--` before any option, or npm keeps it for itself: `npm create neev@latest my-app -- --yes`.
+
+The npm package called `neev` is someone else's. Ours is `create-neev`.
 
 | Command | What it does |
 | --- | --- |
@@ -34,7 +37,7 @@ For new projects, when you want to think the idea through before any repo exists
 
 1. Start a new conversation in any chat assistant, and paste or attach [neev-planner.md](neev-planner.md). `neev planner` prints the same text.
 2. Talk the project through. The chat ends by writing `kickoff.md`: scope, open questions, phases and the Neev settings.
-3. `npx github:nerdyator/neev init my-app --kickoff kickoff.md`. If something is missing or contradicts itself, you get a list to paste back into the chat. With `neev` installed on a Mac, you can copy the file in the chat and run `pbpaste | neev init my-app --kickoff -`.
+3. `npx create-neev@latest init my-app --kickoff kickoff.md`. If something is missing or contradicts itself, you get a list to paste back into the chat. With `neev` installed on a Mac, you can copy the file in the chat and run `pbpaste | neev init my-app --kickoff -`.
 4. Give your coding agent the short prompt it prints. The guidelines are in the repo, so the prompt does not repeat them.
 
 In the project, `node .neev/kickoff.mjs` shows where the plan stands and prints the next prompt. `node .neev/kickoff.mjs approve` is how a person approves the plan, and later accepts each phase.
@@ -104,6 +107,12 @@ The Compose setup was run with Docker 29.10 and Compose 5.8, using stand-ins for
 ## Contributing
 
 Run `npm test` and open a pull request. There are no dependencies to install.
+
+## Releasing
+
+1. Raise the version in `package.json` in a pull request, and merge it.
+2. Publish a GitHub release with the tag `v` plus that version, such as `v0.4.1`. The `publish` workflow runs the tests and stages the package on npm.
+3. Approve it on npmjs.com under **Staged Packages**. Nobody can install the version before that.
 
 ## License
 

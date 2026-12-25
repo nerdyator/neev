@@ -1,6 +1,6 @@
 {
   "name": "create-neev",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Start any project on a solid engineering baseline: decisions, docs, skills, hooks and CI for Claude Code, Antigravity, Codex, OpenCode and Pi.",
   "type": "module",
   "bin": {
@@ -21,6 +21,17 @@
     "test": "node --test",
     "planner": "node bin/neev.mjs planner > neev-planner.md"
   },
+  "keywords": [
+    "create",
+    "scaffold",
+    "boilerplate",
+    "coding-agents",
+    "claude-code",
+    "codex",
+    "opencode",
+    "agents-md",
+    "git-hooks"
+  ],
   "license": "MIT",
   "author": "Amit Chavan",
   "repository": {

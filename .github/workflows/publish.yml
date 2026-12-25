@@ -1,0 +1,33 @@
+# Publishing a GitHub release sends that version to npm, where a maintainer approves it with 2FA.
+# npm trusts this repo and this file name (trusted publishing), so there is no token to store or leak.
+name: publish
+on:
+  release:
+    types: [published]
+permissions:
+  contents: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - name: The tag must match the version in package.json
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          VERSION="v$(node -p 'require("./package.json").version')"
+          [ "$TAG" = "$VERSION" ] || { echo "::error::The release tag is $TAG, but package.json says $VERSION."; exit 1; }
+      - run: npm test
+      - run: npm install -g npm@11.21.3 # npm stage needs 11.15 or newer
+      - run: npm stage publish

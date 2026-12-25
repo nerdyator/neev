@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -110,6 +110,9 @@ test('an agent cannot get past the gate by removing the plan', () => {
 test('a table row without its closing pipe still works', () => {
   const t = clean(SAMPLE.replace('the message | Done |', 'the message | Done')); assert.equal(parse(t).phases[1].status, 'waiting');
   let x = approve(t.replace('the day before |  |', 'the day before | Yes |'), 'T', '2026-01-01').text.replace('| Waiting |', '| Done'); assert.match(approve(x, 'T', '2026-01-02').error, /could not be read/, 'never says "saved" without saving');
+});
+test('an option that npm create kept for itself is reported, not ignored', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'neev-k-')); const r = run(dir, 'node', [BIN, 'my-app', 'kickoff.md'], ''); assert.equal(r.code, 1); assert.match(r.out, /npm create neev@latest my-app -- --kickoff/); assert.deepEqual(readdirSync(dir), []);
 });
 test('a second kick-off is refused in a project that already uses Neev', () => { const r = run(fresh(), 'node', [BIN, 'init', '.', '--kickoff', '-'], SAMPLE); assert.equal(r.code, 1); assert.match(r.out, /already uses Neev/); });
 test('neev-planner.md is the current planner', () => assert.equal(readFileSync(join(HERE, '../neev-planner.md'), 'utf8'), `${planner()}\n`, 'run `npm run planner`'));
