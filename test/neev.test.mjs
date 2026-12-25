@@ -36,7 +36,7 @@ test('every single answer renders, with no gaps in the text', () => {
     for (const [p, f] of Object.entries(render(a, { date: '2026-01-01' }))) if (!p.startsWith('.neev/') || p.endsWith('.json')) {
       assert.ok(!/\bundefined\b|\[object Object\]|\bNaN\b/.test(f.text), `${q.id}=${v} ${p}`);
       if (p.endsWith('.json')) JSON.parse(f.text);
-      if (p.endsWith('SKILL.md')) { const [, name] = /^---\nname: ([a-z0-9-]{1,64})\ndescription: .{20,1024}\n---/.exec(f.text) ?? []; assert.equal(name, p.split('/').at(-2)); }
+      if (p.endsWith('SKILL.md')) { const [, name] = /^---\nname: ([a-z0-9-]{1,64})\ndescription: .{20,1024}\n---/.exec(f.text) ?? []; assert.equal(name, p.split('/').at(-2)); assert.ok(!/: | #/.test(/^description: (.*)$/m.exec(f.text)[1]), `${p}: a colon or hash breaks strict YAML`); }
     }
   }
 });
