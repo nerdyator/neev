@@ -9,6 +9,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { dirname, join, posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { KICKOFF, changesIn, isApproved, load as loadKickoff, next as nextPhase, parse as parseKickoff, scopeOf, stateProblems } from './kickoff.mjs';
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const git = (args, cwd = ROOT) => execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 256e6, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -33,8 +34,8 @@ export function glob(pattern) {
 }
 export const matches = (path, patterns = []) => patterns.some((p) => glob(p).test(path));
 
-const CODE = /\.(m?[jt]sx?|c[jt]s|vue|svelte|astro|py|rb|php|go|rs|java|kts?|swift|dart|cs|fs|scala|ex|exs|clj|c|cc|cpp|h|hpp|m|mm|lua|r|sh|bash|sql|prisma|graphql|gql|proto)$/i;
-const OWN = /^(\.neev|\.agents|\.claude|\.codex|\.opencode|\.pi|\.githooks)\//;
+export const CODE = /\.(m?[jt]sx?|c[jt]s|vue|svelte|astro|py|rb|php|go|rs|java|kts?|swift|dart|cs|fs|scala|ex|exs|clj|c|cc|cpp|h|hpp|m|mm|lua|r|sh|bash|sql|prisma|graphql|gql|proto)$/i;
+export const OWN = /^(\.neev|\.agents|\.claude|\.codex|\.opencode|\.pi|\.githooks)\//;
 const BINARY = /\.(png|jpe?g|gif|webp|ico|pdf|zip|gz|jar|woff2?|ttf|otf|mp[34]|mov|wasm|keystore|jks|lockb)$/i;
 const LOCK = /(^|\/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lock|poetry\.lock|uv\.lock|Cargo\.lock|go\.sum|Gemfile\.lock|composer\.lock|Podfile\.lock|pubspec\.lock|packages\.lock\.json)$/;
 
@@ -255,6 +256,14 @@ function changeFindings({ files, changed }, cfg, mode, base) {
     }
   }
 
+  const plan = loadKickoff(ROOT); const later = mode === 'all' ? null : tryGit(['show', `${mode === 'base' ? (tryGit(['merge-base', base, 'HEAD'])?.trim() || base) : 'HEAD'}:${KICKOFF}`]);
+  if (!plan && later && nextPhase(parseKickoff(later))) push('kickoff', KICKOFF, 'The plan was deleted, but its phases are not finished.', 'Bring it back with `git restore --staged --worktree docs/kickoff.md`. To stop using a plan, a person sets "kickoff" to "off" in .neev/config.json.');
+  if (plan) {
+    const code = changed.filter((p) => CODE.test(p) && !OWN.test(p) && !/^(?:docs|docker)\//.test(p) && !matches(p, cfg.paths.contract));
+    if (code.length && mode !== 'all' && !isApproved(plan)) push('kickoff', code[0], 'There is code in this change, but the plan in docs/kickoff.md is still a draft.', 'A person approves the plan first: `node .neev/kickoff.mjs approve`.');
+    for (const [message, fix] of stateProblems(plan)) push('kickoff', KICKOFF, message, fix);
+    const now = read(KICKOFF); if (later && isApproved(parseKickoff(later)) && scopeOf(later) !== scopeOf(now) && changesIn(now) <= changesIn(later)) push('kickoff', KICKOFF, 'The scope changed after the plan was approved, and the change is not recorded.', 'Add a row under "Scope changes": date, what changed, why, effect on the plan, who agreed.');
+  }
   for (const p of changed) if (isBrief(p)) {
     const old = mode === 'all' ? null : tryGit(['show', `${mode === 'base' ? (tryGit(['merge-base', base, 'HEAD'])?.trim() || base) : 'HEAD'}:${p}`]);
     for (const [message, fix] of briefProblems(read(p), old, cfg.brief ?? [])) push('feature-brief', p, message, fix);

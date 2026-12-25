@@ -2,17 +2,21 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
-import { COMMANDS, LATER, QUESTIONS, hasContainers, optionOf, resolve as resolveAnswers, visible } from '../lib/questions.mjs';
+import { COMMANDS, LATER, QUESTIONS, hasContainers, optionOf, readAnswers, resolve as resolveAnswers, visible } from '../lib/questions.mjs';
 import { RULES, rulesFor } from '../lib/rules.mjs';
-import { VERSION, configFor, render } from '../lib/render.mjs';
+import { VERSION, configFor, render, withKickoff } from '../lib/render.mjs';
 import { apply } from '../lib/apply.mjs';
 import { apps, containerCommands } from '../lib/containers.mjs';
 import { adrs, baselineTables } from '../lib/docs.mjs';
+import { planner } from '../lib/planner.mjs';
+import { clean, forProject, gaps, parse as parseKickoff, promptFor } from '../runtime/kickoff.mjs';
 import * as ui from '../lib/prompt.mjs';
 
 const HELP = `Neev ${VERSION}: start any project on a solid engineering baseline.
 
+  neev planner                 Print the planning prompt for ChatGPT, Claude, Gemini, DeepSeek or any other chat
   neev init [folder]           Ask, then set up a new or existing project
+       --kickoff <file.md>     Set it up from the kick-off that chat wrote (- reads standard input)
        --answers <file.json>   Take answers from a file instead of asking
        --yes                   Accept every default
        --dry-run               Show what would be written
@@ -22,7 +26,7 @@ const HELP = `Neev ${VERSION}: start any project on a solid engineering baseline
   neev questions               List every question and its allowed answers, as JSON
   neev rules                   Print the full baseline as Markdown
 `;
-const argv = process.argv.slice(2); const KNOWN = ['init', 'decide', 'sync', 'check', 'questions', 'rules', 'help'];
+const argv = process.argv.slice(2); const KNOWN = ['planner', 'init', 'decide', 'sync', 'check', 'questions', 'rules', 'help'];
 const cmd = KNOWN.includes(argv[0]) ? argv.shift() : argv.includes('--help') || argv.includes('-h') ? 'help' : argv.includes('--version') ? 'version' : 'init';
 const flag = (n) => { const i = argv.indexOf(n); return i >= 0 ? (argv.splice(i, 1), true) : false; };
 const value = (n) => { const i = argv.indexOf(n); if (i < 0) return undefined; const [, v] = argv.splice(i, 2); if (!v) throw new Error(`${n} needs a value.`); return v; };
@@ -74,19 +78,20 @@ function summary(res, dry) {
 }
 
 async function init() {
-  const yes = flag('--yes'), dry = flag('--dry-run'), file = value('--answers');
-  const bad = argv.find((x) => x.startsWith('-')); if (bad) throw new Error(`Unknown option ${bad}. Run \`neev help\`.`);
+  const yes = flag('--yes'), dry = flag('--dry-run'), file = value('--answers'), plan = value('--kickoff');
+  const bad = argv.find((x) => x.startsWith('-')); if (plan && (file || yes)) throw new Error('Use --kickoff on its own: the answers are inside it.'); if (bad) throw new Error(`Unknown option ${bad}. Run \`neev help\`.`);
   const root = resolve(argv[0] ?? '.'); const found = detect(root);
   if (existsSync(join(root, '.neev/answers.json'))) throw new Error('This project already uses Neev. Use `neev decide` for open questions or `neev sync` to rebuild.');
-  const given = file ? JSON.parse(readFileSync(resolve(file), 'utf8')) : {}; const { commands: gc, ...raw } = given;
-  raw.name ??= argv[0] || file || yes ? basename(root) : undefined; if (raw.name === undefined) delete raw.name;
+  const kick = plan ? readKickoff(plan) : null;
+  const given = kick ? { ...kick.answers, commands: kick.commands } : file ? JSON.parse(readFileSync(resolve(file), 'utf8')) : {}; const { commands: gc, ...raw } = given;
+  raw.name ??= argv[0] || file || yes || kick ? basename(root) : undefined; if (raw.name === undefined) delete raw.name;
   let answers, commands;
-  if (yes || file) { if (found.stack && !raw.stack) raw.stack = found.stack; answers = resolveAnswers(raw); commands = { ...found.commands, ...gc }; }
+  if (yes || file || kick) { if (found.stack && !raw.stack) raw.stack = found.stack; answers = resolveAnswers(raw); commands = { ...found.commands, ...gc }; }
   else ({ answers, commands } = await interview(raw, found));
 
   const unknown = Object.keys(commands).find((k) => !COMMANDS.some(([c]) => c === k)); if (unknown) throw new Error(`Unknown command "${unknown}". Use ${COMMANDS.map(([c]) => c).join(', ')}.`);
   const who = git(root, 'config', 'user.name') || 'the project lead';
-  const files = render(answers, { commands, who, date: today() });
+  const files = render(answers, { commands, who, date: today() }); if (kick) withKickoff(files, kick.k, kick.text);
   if (!dry) mkdirSync(root, { recursive: true });
   const res = apply(root, files, { dry }); summary(res, dry);
   if (dry) { console.log(res.created.map((p) => `    ${p}`).join('\n')); return; }
@@ -105,6 +110,18 @@ async function init() {
   console.log(`${ui.green('✓')} ${rulesFor(answers).length} of ${RULES.length} rules apply. See docs/baseline.md.`);
   if (open.length) console.log(`${ui.yellow('!')} Open decisions: ${open.map((q) => q.adr).join(', ')}. Run \`neev decide\`.`);
   console.log(`\n${ui.bold('Next')}\n  1. Set any missing commands in .neev/config.json${commands.test ? '' : ' (test is empty)'}\n  2. Commit: git add -A && git commit -m "chore: start on the Neev baseline"${hasContainers(answers) && apps(answers).length ? '\n     Try it now: cp .env.example .env && docker compose up --build. Placeholders answer until your apps exist' : ''}\n${answers.harnesses.length ? '  3. Approve the guard once in each agent. docs/onboarding.md says how\n' : ''}  4. ${answers.gitHost === 'other' ? 'Run node .neev/check.mjs --base <main> in your CI and make it required' : 'Make the "baseline" CI job required on the main branch. Without that, every check can be skipped'}\n`);
+  if (kick) console.log(`${ui.bold('Then give your coding agent this')}\n\n${promptFor(parseKickoff(kick.text))}\n\n${ui.dim('node .neev/kickoff.mjs shows where the plan stands and prints the next prompt.')}\n`);
+}
+
+/** The file a chat assistant wrote. Everything that is wrong comes back at once, ready to paste into that chat. */
+function readKickoff(path) {
+  const text = clean(readFileSync(path === '-' ? 0 : resolve(path), 'utf8')); const k = parseKickoff(text); const read = readAnswers(k.answers ?? '');
+  if (!k.title && !k.phases.length && !k.reqs.size) throw new Error('This is not a kick-off file. It should start with "# Kick-off: <project name>". Run `neev planner` for the prompt that makes one.');
+  const bad = [...gaps(text), ...(k.answers ? read.problems : ['The section "## Neev answers" with its JSON block is missing.'])];
+  for (const p of k.phases) if (p.status !== 'waiting') bad.push(`Phase ${p.n} must have the status Waiting. A person changes it later.`);
+  if (!bad.length) try { resolveAnswers(read.answers); } catch (e) { bad.push(e.message); }
+  if (bad.length) throw new Error(`This kick-off is not ready. Paste this into the chat that wrote it:\n\nPlease correct kickoff.md and give me the whole file again:\n${bad.map((b) => `- ${b}`).join('\n')}`);
+  return { k, text: forProject(text), answers: read.answers, commands: Object.fromEntries(Object.entries(read.commands).filter(([, v]) => typeof v === 'string' && v.trim())) };
 }
 
 async function decide() {
@@ -148,6 +165,7 @@ function sync(root, a, before = a, force = false) {
 try {
   if (cmd === 'help') console.log(HELP);
   else if (cmd === 'version') console.log(VERSION);
+  else if (cmd === 'planner') console.log(planner());
   else if (cmd === 'rules') console.log(`# Neev baseline\n\n${baselineTables(RULES)}`);
   else if (cmd === 'questions') console.log(JSON.stringify(QUESTIONS.map(({ when, ...q }) => ({ id: q.id, ask: q.ask, type: q.type, default: q.def, conditional: Boolean(when), canDecideLater: Boolean(q.adr), options: q.options })), null, 2));
   else if (cmd === 'check') { const root = git('.', 'rev-parse', '--show-toplevel') ?? '.'; if (!existsSync(join(root, '.neev/check.mjs'))) throw new Error('No Neev project here. Run `neev init` first.'); process.exitCode = spawnSync(process.execPath, [join(root, '.neev/check.mjs'), ...argv], { stdio: 'inherit' }).status ?? 1; }
