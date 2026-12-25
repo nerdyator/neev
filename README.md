@@ -1,6 +1,6 @@
 # Neev (नींव)
 
-*Neev* means foundation. It asks a project lead about 26 questions, then sets up the repo: folders, documents, decision records, an API contract, git hooks, CI, and the same rules for Claude Code, Codex, OpenCode and Pi.
+*Neev* means foundation. It asks a project lead about 31 questions, then sets up the repo: folders, documents, decision records, an API contract, git hooks, CI, and the same rules for Claude Code, Codex, OpenCode and Pi.
 
 It does not choose or install a language or framework. It needs Node.js 20 or newer and git, and has no dependencies.
 
@@ -39,19 +39,42 @@ All four use the same `.neev/check.mjs`.
 
 ## What the checks can and cannot see
 
-**Can:** leaked secrets, `.env` files, SQL that hard-deletes, SQL tables without audit columns or a tenant key, one-step destructive migrations, code changed without a test, API changed without the contract, undocumented hosts and variables, sensitive words in log calls, incomplete decision records.
+**Can:** leaked secrets, `.env` files, SQL that hard-deletes, SQL tables without audit columns or a tenant key, one-step destructive migrations, code changed without a test, API changed without the contract, undocumented hosts and variables, one module importing another's internals, published database ports, privileged containers, secrets baked into images, unanswered parts of a frozen feature brief, scope changed without a record, falling test coverage, a brand name typed into white-label code, sensitive words in log calls, incomplete decision records.
 
-**Cannot:** whether a test is any good, whether permissions are right, whether a query is slow. Those are in the skills and the review checklist. Tables defined only in an ORM's own language are not parsed, so the audit-column check needs SQL migrations. Most checks read one line at a time, so a `DELETE` and its `FROM` on separate lines are missed. The secret patterns are a first net; also turn on your git host's secret scanning.
+**Cannot:** whether a test is any good, whether permissions are right, whether a query is slow. Those are in the skills and the review checklist. Tables defined only in an ORM's own language are not parsed, so the audit-column check needs SQL migrations. Most checks read one line at a time, so a `DELETE` and its `FROM` on separate lines are missed. The module check reads imports, so it does not see a query that touches another module's tables, or languages that load classes by name, such as Ruby. The secret patterns are a first net; also turn on your git host's secret scanning.
+
+## Modules and containers
+
+The default backend is a modular monolith: one app, with a folder per business area under `modules/`, and one container per app. Compose files work from the first minute, because placeholder images answer `/health` until your apps exist:
+
+```sh
+cp .env.example .env && docker compose up --build
+```
+
+Modules are not containers. To handle more load, first run more copies of the whole app (`--scale api=3`). Split one module out when measurements show it needs its own scale. `docs/architecture/modules.md` in each project has the steps.
+
+## Features, screens and coverage
+
+- **Feature briefs** live in `docs/features/`. A person freezes a brief before design starts; agents cannot. After that, a check blocks a scope change that is not recorded.
+- **Screens** are listed in `docs/design/screens.md` with their URL, states, texts and the sizes they were checked at.
+- **Coverage** is read from the report your tests already write (lcov, Cobertura, Clover, JaCoCo or Go). The total may not fall below `coverage.floor` in `.neev/config.json`, which starts at 0. Raise it as the number grows.
+- **Postman:** `node .neev/run.mjs collection` generates the collection from the OpenAPI contract. This one command downloads a tool from npm.
+
+## Upgrading an older project
+
+Run `neev sync`, then `neev decide`. New decisions, such as backend structure or white label, are asked instead of assumed. Your own documents are never rewritten, so new parts of the pull-request template and the API contract have to be copied by hand. Check `audiences` and `alerts` in `.neev/answers.json`: they start as "admin" and "slack".
 
 ## Change it for your company
 
-- Rules: `lib/rules.mjs`. Questions and options: `lib/questions.mjs`. Skills: `lib/skills.mjs`. Documents: `lib/docs.mjs`.
+- Rules: `lib/rules.mjs`. Questions and options: `lib/questions.mjs`. Skills: `lib/skills.mjs`. Containers: `lib/containers.mjs`. Documents: `lib/docs.mjs`.
 - One project only: edit its `.neev/config.json` to change a check's level (`block`, `warn`, `off`), exempt a table, or add a waiver with an owner and an expiry date.
 - Run `npm test` after any change.
 
 ## Tested with
 
-On macOS, each agent was run against a scripted model that tried `git commit --no-verify` in a fresh Neev project. The guard stopped it in Claude Code 2.1.355, Codex 0.179.0, OpenCode 1.19.6 and 2.6.6, and Pi 1.11.0. These tools change their hook formats often, so test again after a major upgrade. Windows is not tested.
+On macOS, each agent was run against a scripted model that tried `git commit --no-verify` in a fresh Neev project. The guard stopped it in Claude Code 2.1.355, Codex 0.179.0, OpenCode 1.19.6 and 2.6.6, and Pi 1.11.0. These tools change their hook formats often, so test again after a major upgrade. Windows is not tested. OpenCode v1 needs 1.18.29 or newer.
+
+The Compose setup was run with Docker 29.10 and Compose 5.8, using stand-ins for the official images, because Docker Hub was not reachable from the test machine. Coverage was tested with real reports from Node, Python and Go, and with samples for JaCoCo and Clover.
 
 ## Contributing
 

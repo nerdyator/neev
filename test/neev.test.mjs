@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -78,6 +78,11 @@ const WARN = {
 };
 for (const [name, [path, text, id]] of Object.entries(WARN)) test(`warns on ${name}`, () => { reset(base); put(base, path, text + '\n'); const r = check(base); assert.ok(r.warns.some((f) => f.check === id), JSON.stringify(r.findings)); assert.equal(r.blocks.length, 0, JSON.stringify(r.blocks)); });
 
+test('contract check looks at routes, not at everything under services/api', () => {
+  for (const [p, want] of [['services/api/src/price.ts', false], ['services/api/src/modules/orders/orders.controller.ts', true], ['apps/web/app/api/pay/route.ts', true], ['services/api/src/http/api/orders.ts', true]]) { reset(base); put(base, p, 'export const x = 1\n'); assert.equal(ids(check(base)).includes('contract-first'), want, p); }
+  const root = project(); const p = join(root, '.neev/config.json'); const cfg = JSON.parse(readFileSync(p)); cfg.paths.api = ['**/api/**', '**/mine/**']; writeFileSync(p, JSON.stringify(cfg)); run(root, 'node', [BIN, 'sync']); const now = JSON.parse(readFileSync(p)).paths.api; assert.ok(!now.includes('**/api/**')); assert.ok(now.includes('**/mine/**')); assert.ok(now.includes('**/pages/api/**'));
+});
+
 const FINE = {
   'complete table': ['db/migrations/7.sql', `CREATE TABLE IF NOT EXISTS "public"."orders" (\n id uuid,\n ${AUDIT.split(', ').join(',\n ')}\n);`],
   'camelCase columns': ['db/migrations/8.sql', 'CREATE TABLE "Order" ("id" uuid, "createdAt" t, "createdBy" t, "updatedAt" t, "updatedBy" t, "deletedAt" t, "deletedBy" t, "tenantId" t);'],
@@ -131,6 +136,7 @@ test('a line that starts with "++ " does not hide the rest of the file', () => {
 test('checks run through a symlinked path', () => {
   reset(base); put(base, 'src/x.sql', 'DELETE FROM orders;\n'); const link = join(mkdtempSync(join(tmpdir(), 'neev-')), 'link'); symlinkSync(base, link, 'dir');
   assert.equal(run(link, 'node', [join(link, '.neev/check.mjs')]).code, 1);
+  assert.match(run(link, 'node', [join(link, '.neev/coverage.mjs')]).out, /No coverage report yet/);
 });
 
 test('the guard loads inside a host whose own path is not on disk, as in OpenCode', () => {
@@ -141,7 +147,7 @@ test('the baseline says what the checks really do', () => {
   const how = (id, strictness) => rulesFor(resolve({ strictness })).find((r) => r.id === id).how;
   assert.deepEqual(['standard', 'strict', 'advisory'].map((s) => how('CHG-01', s)), ['warn', 'block', 'warn']);
   assert.deepEqual(['standard', 'strict', 'advisory'].map((s) => how('DAT-03', s)), ['block', 'block', 'warn']);
-  assert.equal(how('SEC-03', 'advisory'), 'block');
+  assert.equal(how('SEC-03', 'advisory'), 'block'); for (const id of ['ARC-03', 'TST-02', 'OPS-03', 'PRO-03']) assert.equal(how(id, 'advisory'), 'warn', id);
 });
 
 test('works in a git worktree', () => {
@@ -151,17 +157,95 @@ test('works in a git worktree', () => {
   assert.equal(run(root, 'node', ['.neev/guard.mjs'], { input: JSON.stringify({ hook_event_name: 'Stop', cwd: wt, stop_hook_active: true }) }).code, 0);
 });
 
+// ---------------------------------------------------------------- modules
+const M = 'services/api/src/modules/billing/pay';
+const REACH = {
+  'relative path': [`${M}.ts`, "import { repo } from '../orders/repo'"], 'path alias': [`${M}.ts`, "import type { Row } from '@/modules/orders/db/rows'"], 'multi-line import': [`${M}.ts`, "} from '../orders/internal/repo.js'"], require: [`${M}.js`, "const r = require('../orders/repo')"],
+  'python relative': [`${M}.py`, 'from ..orders.repo import get_order'], 'python absolute': [`${M}.py`, 'from app.modules.orders.repo import get_order'], java: ['src/main/java/shop/modules/billing/Pay.java', 'import shop.modules.orders.internal.OrderRepo;'],
+  go: ['internal/modules/billing/pay.go', '\t"shop/internal/modules/orders/store"'], rust: ['src/modules/billing/pay.rs', 'use crate::modules::orders::repo::Order;'], csharp: ['src/Modules/Billing/Pay.cs', 'using Shop.Modules.Orders.Data;'], php: ['src/Modules/Billing/Pay.php', 'use App\\Modules\\Orders\\Repo;'],
+};
+for (const [name, [path, text]] of Object.entries(REACH)) test(`module boundary: stops ${name}`, () => { reset(base); put(base, path, text + '\n'); const f = check(base).blocks.find((x) => x.check === 'module-boundary'); assert.ok(f, JSON.stringify(check(base).findings)); assert.match(f.message, /billing" reaches into "orders/i); });
+const STAY = {
+  'exports file': [`${M}.ts`, "import { getOrder } from '../orders/exports'"], 'exports folder': [`${M}.ts`, "import { getOrder } from '@/modules/orders/exports/queries'"], 'module root': [`${M}.ts`, "import { getOrder } from '../orders'"], 'nest module': [`${M}.ts`, "import { OrdersModule } from '../orders/orders.module'"], 'own files': [`${M}.ts`, "import { x } from './repo'\nimport { y } from '../billing/deep/z'"], shared: [`${M}.ts`, "import { money } from '../shared/money'"], packages: [`${M}.ts`, "import x from 'node_modules/orders/repo'\nimport { modules } from 'webpack'"],
+  'java exports': ['src/main/java/shop/modules/billing/Pay.java', 'import shop.modules.orders.exports.OrderApi;'], 'python exports': [`${M}.py`, 'from ..orders.exports import get_order'], 'not an import': [`${M}.ts`, "const doc = 'see modules/orders/repo'"], 'code outside modules': ['services/api/src/main.ts', "import { r } from './modules/orders/repo'"],
+};
+for (const [name, [path, text]] of Object.entries(STAY)) test(`module boundary: allows ${name}`, () => { reset(base); put(base, path, text + '\n'); assert.ok(!ids(check(base)).includes('module-boundary'), JSON.stringify(check(base).findings)); });
+
+// ---------------------------------------------------------------- containers
+const D = (...l) => ['docker/x.Dockerfile', l.join('\n')], K = (...l) => ['compose.extra.yaml', ['services:', '  x:', ...l.map((y) => `    ${y}`)].join('\n')];
+const BOX = { 'database port': [K('ports:', '  - "5432:5432"'), 'container-unsafe'], 'port from a variable': [K('ports:', '  - "${P:-6379}:6379"'), 'container-unsafe'], privileged: [K('privileged: true'), 'container-unsafe'], 'docker socket': [K('volumes:', '  - /var/run/docker.sock:/var/run/docker.sock'), 'container-unsafe'], 'env file in image': [D('FROM a:1', 'COPY .env /app/', 'USER 1000'), 'container-unsafe'], 'secret in image': [D('FROM a:1', 'ENV API_TOKEN=abc', 'USER 1000'), 'container-unsafe'], latest: [K('image: redis:latest'), 'container-hygiene'], untagged: [D('FROM node', 'USER node'), 'container-hygiene'], root: [D('FROM a:1 AS b', 'USER 1000', 'FROM a:1', 'CMD x'), 'container-hygiene'] };
+for (const [name, [[path, text], id]] of Object.entries(BOX)) test(`containers: finds ${name}`, () => { reset(base); put(base, path, text + '\n'); assert.deepEqual([...new Set(ids(check(base)))], [id], JSON.stringify(check(base).findings)); });
+const BOXOK = { 'laptop-only port': K('ports:', '  - "127.0.0.1:5432:5432"'), 'web port': K('ports:', '  - "80:80"'), 'pinned and variable images': K('image: ${R:-local}/x:${TAG}'), 'multi-stage': D('FROM node:24 AS build', 'FROM build AS test', 'FROM gcr.io/distroless/nodejs24:nonroot', 'COPY --from=build /a /a'), 'build arg from outside': D('FROM a:1', 'ARG NPM_TOKEN', 'COPY .env.example /x', 'USER 1000'), 'digest and scratch': D('FROM a@sha256:abc AS b', 'FROM scratch', 'USER 1000') };
+for (const [name, [path, text]] of Object.entries(BOXOK)) test(`containers: allows ${name}`, () => { reset(base); put(base, path, text + '\n'); assert.deepEqual(check(base).findings, []); });
+
+const compose = spawnSync('docker', ['compose', 'version']).status === 0;
+test('every mix of apps gives a valid compose setup', { skip: !compose && 'Docker Compose is not installed' }, () => {
+  for (const kinds of [['web'], ['api'], ['worker'], ['web', 'api'], ['api', 'worker'], ['web', 'worker'], ['web', 'mobile', 'api', 'worker', 'ai']]) for (const layout of ['monorepo', 'single']) for (const datastore of ['sql', 'document', 'none']) for (const architecture of ['modular', 'services']) {
+    const files = render(resolve({ name: 'My "Shop" 2!', kinds, layout, datastore, architecture }), { date: '2026-01-01' }); const dir = mkdtempSync(join(tmpdir(), 'neev-c-')); const at = `${kinds} ${layout} ${datastore} ${architecture}`;
+    for (const [p, f] of Object.entries(files)) if (/^(compose|docker\/|\.env\.example)/.test(p)) put(dir, p === '.env.example' ? '.env' : p, f.text);
+    for (const args of [['-f', 'compose.yaml'], []]) { const r = run(dir, 'docker', ['compose', ...args, 'config', '--format', 'json']); assert.equal(r.code, 0, `${at}: ${r.out}`); const c = JSON.parse(r.out.slice(r.out.indexOf('{'))); for (const [n, s] of Object.entries(c.services)) { if (s.build) assert.ok(existsSync(join(dir, s.build.dockerfile)), `${at}: ${n}`); if (args.length && n !== 'proxy') assert.ok(!s.ports, `${at}: ${n} is public`); const img = s.image; if (img.startsWith('local/')) assert.ok(Object.values(c.services).some((x) => x.build && x.image === img), `${at}: nothing builds ${img}`); } }
+  }
+});
+test('no container files, rules or skill when they do not apply', () => {
+  for (const a of [{ kinds: ['mobile'] }, { kinds: ['library'] }, { kinds: ['api'], runtime: 'platform' }, { kinds: ['api'], runtime: 'later' }]) { const f = render(resolve(a), { date: '2026-01-01' }); assert.ok(!Object.keys(f).some((p) => /compose|docker/i.test(p)), JSON.stringify(a)); }
+  const simple = render(resolve({ kinds: ['api'], architecture: 'simple' }), { date: '2026-01-01' }); assert.ok(!simple['docs/architecture/modules.md']); assert.ok(!simple['docs/baseline.md'].text.includes('ARC-03'));
+});
+
+// ---------------------------------------------------------------- feature briefs, brand, coverage
+const branded = project({ name: 'FarmShop', kinds: ['web', 'api'], audiences: ['admin', 'agency'], whiteLabel: 'theme' });
+const brief = (status = 'Frozen 2026-12-25, Asha', over = {}) => { const v = { in: 'CSV export of orders', not: 'PDF', plans: 'Pro, Agency', admin: 'No change', agency: 'Exports per client', ...over }; return `# Feature: export\n\n- **Status:** ${status}\n- **Module:** orders\n\n## Outcome\n\nSellers can export orders.\n\n## Scope\n\n- **In:** ${v.in}\n- **Not in:** ${v.not}\n- **Sub-modules and screens:**\n  - Orders list\n\n## Who gets it\n\n- **Plans or account types:** ${v.plans}\n- **What the others see instead:** An upgrade note\n\n## Effect on other panels\n\n- **Admins and support:** ${v.admin}\n- **Agencies:** ${v.agency}\n\n## Permissions\n\n- **Who may see it, and who may change it:** Owners\n\n## Language and brand\n\n- **Texts people receive (email, SMS, push, errors):** One email\n- **What a white-label customer sees:** Their logo\n\n## Alerts\n\n- **What counts as an alert, and which channel gets it:** Failed exports, #orders\n\n## Scope changes\n\n| Date | What changed | Why | Effect on the plan | Agreed by |\n| --- | --- | --- | --- | --- |\n${v.row ?? ''}`; };
+const F = 'docs/features/export.md'; const briefs = (root) => check(root).findings.filter((f) => f.check === 'feature-brief').map((f) => f.message);
+
+test('brief: a draft may have gaps, a frozen one may not', () => {
+  reset(branded); put(branded, F, readFileSync(join(branded, 'docs/features/template.md'), 'utf8')); assert.deepEqual(briefs(branded), []);
+  put(branded, F, brief()); assert.deepEqual(briefs(branded), []);
+  put(branded, F, brief(undefined, { plans: '', agency: '' })); assert.equal(briefs(branded).length, 2); assert.match(briefs(branded).join(), /Plans or account types.*Agencies/);
+  put(branded, F, brief('Live', { plans: '' })); assert.equal(briefs(branded).length, 1); put(branded, F, brief().replace(/## Effect on other panels[\s\S]*?(?=## Permissions)/, '')); assert.match(briefs(branded).join(), /Effect on other panels/);
+  put(branded, F, '# Feature\n'); assert.match(briefs(branded).join(), /no status/);
+});
+test('brief: a frozen scope changes only with a record', () => {
+  const root = project({ kinds: ['web', 'api'], audiences: ['admin', 'agency'] }); put(root, F, brief()); run(root, 'git', ['add', '-A']); const c = run(root, 'git', ['commit', '-m', 'docs: freeze export']); assert.equal(c.code, 0, c.out); const b = run(root, 'git', ['rev-parse', 'HEAD']).out.trim();
+  put(root, F, brief('Building', { in: 'CSV and Excel' })); assert.match(briefs(root).join(), /not recorded/); run(root, 'git', ['add', '-A']); assert.notEqual(run(root, 'git', ['commit', '-m', 'docs: x']).code, 0);
+  put(root, F, brief('Draft')); assert.match(briefs(root).join(), /back to draft/); put(root, F, brief('Live', { admin: 'New report' })); assert.deepEqual(briefs(root), []);
+  put(root, F, brief('Building', { in: 'CSV and Excel', row: '| 2026-12-28 | Excel too | Two big customers | Three more days | Asha |\n' })); assert.deepEqual(briefs(root), []); run(root, 'git', ['add', '-A']); assert.equal(run(root, 'git', ['commit', '-m', 'docs: add excel']).code, 0); assert.equal(check(root, '--base', b).blocks.length, 0);
+  put(root, F, brief('Building', { in: 'CSV, Excel and PDF', row: '| 2026-12-28 | Excel too | Two big customers | Three more days | Asha |\n' })); assert.match(briefs(root).join(), /not recorded/);
+});
+test('brand name in code is reported only for white label', () => {
+  reset(branded); const says = (t, p = 'apps/web/Header.tsx') => { put(branded, p, t + '\n'); put(branded, 'tests/a.test.ts', '1\n'); return ids(check(branded)); };
+  for (const t of ['const title = "Welcome to FarmShop"', '<h1>Hello from FarmShop today</h1>', "subject: 'Your FarmShop order'"]) assert.deepEqual(says(t), ['brand-in-code'], t);
+  for (const t of ['import x from "@FarmShop/ui"', 'const FarmShopClient = 1 // FarmShop', 'const p = "/srv/FarmShop/data"', 'title: t("welcome", { brand })', 'const s = "FarmShopping"']) assert.deepEqual(says(t), [], t);
+  reset(base); put(base, 'src/a.ts', 'const t = "Welcome to app"\n'); assert.ok(!ids(check(base)).includes('brand-in-code'));
+});
+
+const cov = (root, ...a) => run(root, 'node', ['.neev/coverage.mjs', ...a]);
+const REPORTS = {
+  lcov: ['coverage/lcov.info', 'TN:\nSF:src/a.ts\nDA:1,1\nDA:2,0\nDA:3,4\nDA:4,0\nend_of_record\n'],
+  cobertura: ['coverage.xml', '<?xml version="1.0"?>\n<coverage line-rate="0.5"><packages><package name="."><classes><class name="a.ts" filename="src/a.ts"><lines><line number="1" hits="1"/><line number="2" hits="0"/><line number="3" hits="2"/><line number="4" hits="0"/></lines></class></classes></package></packages></coverage>'],
+  jacoco: ['build/reports/jacoco.xml', '<?xml version="1.0"?><report name="x"><package name="src"><sourcefile name="a.ts"><line nr="1" mi="0" ci="3"/><line nr="2" mi="2" ci="0"/><line nr="3" mi="0" ci="1"/><line nr="4" mi="1" ci="0"/></sourcefile></package></report>'],
+  clover: ['clover.xml', '<?xml version="1.0"?><coverage generated="1"><project timestamp="1"><file name="a.ts" path="src/a.ts"><line num="1" type="stmt" count="1"/><line num="2" type="stmt" count="0"/><line num="3" type="stmt" count="1"/><line num="4" type="stmt" count="0"/></file></project></coverage>'],
+  go: ['coverage.out', 'mode: set\nexample.com/shop/src/a.ts:1.1,1.9 1 1\nexample.com/shop/src/a.ts:2.1,2.9 1 0\nexample.com/shop/src/a.ts:3.1,3.9 1 1\nexample.com/shop/src/a.ts:4.1,4.9 1 0\n'],
+};
+for (const [kind, [path, text]] of Object.entries(REPORTS)) test(`coverage reads ${kind}`, () => { reset(branded); put(branded, 'src/a.ts', '1\n2\n3\n4\n'); run(branded, 'git', ['add', '-N', 'src/a.ts']); put(branded, path, text); const r = cov(branded); rmSync(join(branded, path)); assert.equal(r.code, 0, r.out); assert.match(r.out, /Coverage: 50% in total.*Changed lines: 50% of 4/); assert.match(r.out, /src\/a\.ts:2,4/); });
+test('coverage: the floor blocks, a missing report blocks only with a floor, untested new files are named', () => {
+  const root = project(); const p = join(root, '.neev/config.json'); const cfg = JSON.parse(readFileSync(p)); const floor = (n) => writeFileSync(p, JSON.stringify({ ...cfg, coverage: { ...cfg.coverage, floor: n } }));
+  let r = cov(root); assert.equal(r.code, 0); assert.match(r.out, /No coverage report yet/); floor(80); assert.equal(cov(root).code, 1);
+  put(root, 'src/a.ts', '1\n2\n3\n4\n'); put(root, 'src/b.ts', 'x\n'); run(root, 'git', ['add', '-A']); run(root, 'git', ['commit', '-qm', 'feat: a', '--no-verify']); put(root, ...REPORTS.lcov);
+  r = cov(root, '--base', 'HEAD~1'); assert.equal(r.code, 1); assert.match(r.out, /fell to 50%, below the floor of 80%/); assert.match(r.out, /no test loads it: src\/b\.ts/); floor(50); assert.equal(cov(root, '--base', 'HEAD~1').code, 0);
+});
+
 // ---------------------------------------------------------------- the agent guard
 const { evaluate } = await import(pathToFileURL(join(base, '.neev/guard.mjs')));
 const STOP = [
   'git commit --no-verify -m "x"', 'git commit -nm "x"', 'git add . && git commit -m "fix: x" -n', 'git push --no-verify', 'git -c core.hooksPath=/dev/null commit -m x', 'git config core.hooksPath ""',
   'git push --force', 'git push -f origin feat', 'git push origin main', 'git push origin HEAD:main', 'rm -rf /', 'rm -rf ~', 'rm -rf .', 'sudo rm -fr ./*', 'rm -r node_modules .git', 'cat .env', 'grep KEY .env.production', 'cat ./apps/web/.env.local | head',
   'psql $DB -c "DROP TABLE orders"', 'psql "$DB" <<EOF\nTRUNCATE orders;\nEOF', 'mysql -e "DELETE FROM users"', 'terraform destroy', 'terraform apply -auto-approve', 'kubectl delete namespace prod', 'npx prisma migrate reset', 'rails db:drop',
+  'bash -c "git commit --no-verify -m x"', 'cd app && sudo git push -uf origin feat', 'git push origin :main', 'docker compose down -v', 'docker compose -f compose.yaml down --volumes', 'docker volume rm shop_db-data', 'docker system prune -af --volumes', 'npx terraform destroy -target=x',
   'sed -i "s/block/off/" .neev/config.json', 'echo "" > .githooks/pre-commit', 'rm .neev/check.mjs', 'chmod -x .githooks/pre-commit', 'git checkout HEAD~1 -- .neev/config.json',
 ];
 const GO = [
   'git commit -m "fix: never use --no-verify"', 'git commit -am "docs: explain rm -rf / and .env"', 'git commit -m "$(cat <<\'EOF\'\nfix: stop "--no-verify" and DROP TABLE\n\nmentions .env too\nEOF\n)"', 'git commit --amend --no-edit', 'git log -n 5 && git commit -m "x"', 'git push -u origin feat/main-menu', 'git push --force-with-lease origin feat',
   'rm -rf dist', 'rm -rf ./node_modules', 'rm -rf /tmp/build', 'cat .env.example', 'cp .env.example .env', 'echo ".env" >> .gitignore', 'node --env-file=.env server.js', 'docker compose --env-file .env up', 'ls -la .env', 'node .neev/check.mjs --working', 'node .neev/check.mjs --staged 2>&1 | tail -5', 'cat .neev/config.json',
+  'docker compose up -d --build --wait', 'docker compose down', 'docker compose logs -f api', 'docker volume ls', 'docker system prune -f', 'docker run -v /tmp:/x a:1', 'git push origin main-menu', 'git log --oneline -n 5 main', 'bash -c "git commit -m x"',
   'psql $DB -c "SELECT * FROM orders"', 'psql $DB -c "DELETE FROM sessions WHERE id = 1"', 'terraform plan', 'kubectl get pods', 'grep -rn "DROP TABLE" db', 'npm test', 'gh pr create --title "x" --body "removes --no-verify"', 'ls | grep environment',
 ];
 for (const c of STOP) test(`guard stops: ${c.split('\n')[0]}`, () => assert.equal(evaluate({ command: c }).block, true));
@@ -171,6 +255,10 @@ test('guard reads every harness\'s file edits', () => {
   const sql = 'DELETE FROM orders;\n';
   const shapes = { claudeWrite: { file_path: join(base, 'src/a.sql'), content: sql }, claudeEdit: { file_path: join(base, 'src/a.sql'), old_string: 'x', new_string: sql }, openV1: { filePath: 'src/a.sql', oldString: 'x', newString: sql }, piEdit: { path: 'src/a.sql', edits: [{ oldText: 'x', newText: sql }] }, piWrite: { path: 'src/a.sql', content: sql }, codex: { command: `*** Begin Patch\n*** Add File: src/a.sql\n+${sql}*** End Patch` }, openPatch: { patchText: `*** Begin Patch\n*** Update File: src/a.sql\n@@\n-x\n+${sql}*** End Patch` } };
   for (const [n, i] of Object.entries(shapes)) assert.equal(evaluate(i, { cwd: base }).block, true, n);
+});
+test('guard: only a person freezes a brief', () => {
+  reset(base); assert.equal(evaluate({ path: F, content: brief('Draft') }).block, false); assert.equal(evaluate({ path: F, content: brief() }).block, true); put(base, F, brief('Draft')); assert.equal(evaluate({ path: F, edits: [{ oldText: '- **Status:** Draft', newText: '- **Status:** Frozen 2026-12-25' }] }).block, true);
+  put(base, F, brief()); assert.equal(evaluate({ path: F, content: brief('Frozen', { row: '| a | b | c | d | e |' }) }).block, false); assert.equal(evaluate({ path: 'docs/features/README.md', content: '- **Status:** Frozen' }).block, false); reset(base);
 });
 test('guard protects the rules and env files but lets agents work', () => {
   for (const p of ['.neev/config.json', '.githooks/pre-commit', '.claude/settings.json', '.codex/hooks.json', '.opencode/plugins/neev.js', '.pi/extensions/neev.ts', '.env', 'apps/web/.env.local']) assert.equal(evaluate({ path: p, content: 'x' }).block, true, p);
@@ -186,8 +274,20 @@ test('decide closes an open decision and updates the rest', () => {
   assert.match(readFileSync(join(root, '.agents/skills/neev-change-database-schema/SKILL.md'), 'utf8'), /Not decided yet/);
   const r = run(root, 'node', [BIN, 'decide', '--set', 'deletePolicy=hard,ids=uuidv7']); assert.equal(r.code, 0, r.out); assert.equal(check(root, '--release').findings.filter((f) => f.check === 'open-decisions').length, 0);
   assert.equal(JSON.parse(readFileSync(join(root, '.neev/config.json'))).softDelete, false); const s = readFileSync(join(root, '.agents/skills/neev-change-database-schema/SKILL.md'), 'utf8'); assert.match(s, /UUIDv7/); assert.ok(!s.includes('deleted_at'));
-  assert.equal(check(root, '--all').blocks.length, 0); assert.match(readFileSync(join(root, 'docs/decisions/0004-record-identifiers.md'), 'utf8'), /\*\*Status:\*\* Accepted/);
+  assert.equal(check(root, '--all').blocks.length, 0); assert.match(readFileSync(join(root, 'docs/decisions', readdirSync(join(root, 'docs/decisions')).find((f) => f.endsWith('-record-identifiers.md'))), 'utf8'), /\*\*Status:\*\* Accepted/);
 });
+
+test('a project from 0.1.0 is asked the new questions, not given silent defaults', () => {
+  const root = project({ kinds: ['web', 'api'], tenancy: 'single' }); const p = join(root, '.neev/answers.json'); const a = JSON.parse(readFileSync(p)); delete a.architecture; delete a.runtime; writeFileSync(p, JSON.stringify(a));
+  const cp = join(root, '.neev/config.json'); const cfg = JSON.parse(readFileSync(cp)); delete cfg.modules; for (const k of ['module-boundary', 'container-unsafe', 'container-hygiene']) delete cfg.checks[k]; cfg.commands = { setup: '', dev: '', lint: '', test: 'node -e 0', testFull: '', build: '', deployLocal: '' }; cfg.releaseDocs = cfg.releaseDocs.filter((x) => !/modules|compose|docker/.test(x)); writeFileSync(cp, JSON.stringify(cfg));
+  const dir = join(root, 'docs/decisions'); for (const f of readdirSync(dir)) if (/backend-architecture|how-it-runs/.test(f)) rmSync(join(dir, f)); for (const f of ['compose.yaml', 'compose.override.yaml', 'docker', '.dockerignore', 'docs/architecture/modules.md', '.agents/skills/neev-add-or-change-module', '.agents/skills/neev-change-docker-setup']) rmSync(join(root, f), { recursive: true });
+  const before = readdirSync(dir).length; let r = run(root, 'node', [BIN, 'sync']); assert.equal(r.code, 0, r.out); assert.equal(readdirSync(dir).length, before + 2); assert.ok(!existsSync(join(root, 'compose.yaml'))); const nums = readdirSync(dir).map((f) => f.slice(0, 4)).filter((x) => /\d/.test(x)); assert.equal(new Set(nums).size, nums.length);
+  assert.equal(check(root, '--release').findings.filter((f) => f.check === 'open-decisions').length, 2);
+  r = run(root, 'node', [BIN, 'decide', '--set', 'architecture=modular,runtime=compose']); assert.equal(r.code, 0, r.out); assert.ok(existsSync(join(root, 'compose.yaml'))); assert.ok(existsSync(join(root, 'docs/architecture/modules.md'))); assert.equal(check(root, '--release').findings.filter((f) => f.check === 'open-decisions').length, 0);
+  const now = JSON.parse(readFileSync(cp)); assert.equal(now.modules.folder, 'modules'); assert.equal(now.checks['module-boundary'], 'block'); assert.equal(now.commands.test, 'node -e 0'); assert.match(now.commands.dev, /docker compose up/); assert.equal(check(root, '--all').blocks.length, 0);
+});
+
+test('env example gains missing names only', () => { const dir = mkdtempSync(join(tmpdir(), 'neev-')); run(dir, 'git', ['init', '-q']); put(dir, '.env.example', 'LOG_LEVEL=debug\nHTTP_PORT=9000\n'); run(dir, 'node', [BIN, 'init', '.', '--yes']); const t = readFileSync(join(dir, '.env.example'), 'utf8'); assert.equal(t.match(/^LOG_LEVEL=/gm).length, 1); assert.match(t, /^HTTP_PORT=9000$/m); assert.match(t, /^POSTGRES_PASSWORD=/m); });
 
 test('sync keeps what people changed', () => {
   const root = project(); appendFileSync(join(root, 'AGENTS.md'), '\n## Ours\n'); const p = join(root, '.neev/config.json'); const cfg = JSON.parse(readFileSync(p)); cfg.checks['tests-with-code'] = 'block'; cfg.commands.lint = 'mine'; writeFileSync(p, JSON.stringify(cfg));
@@ -209,7 +309,7 @@ test('an existing repo is told about old violations', () => {
   assert.match(run(dir, 'node', [BIN, 'init', '.', '--yes']).out, /already breaks 1 blocking rule \(hard-delete\)/);
 });
 
-test('guard finishes well inside the 20 s hook timeout on huge input', () => { const t = Date.now(); evaluate({ command: `git ${'commit push '.repeat(4000)}` }); evaluate({ command: `echo ${'a '.repeat(50000)}` }); assert.ok(Date.now() - t < 10000, `${Date.now() - t} ms`); });
+test('guard stays fast on huge input', () => { const t = Date.now(); evaluate({ command: `git ${'commit push '.repeat(4000)}` }); evaluate({ command: `echo ${'a '.repeat(50000)}` }); assert.ok(Date.now() - t < 1500, `${Date.now() - t} ms`); });
 
 test('init tells the lead what only a person can do', () => { const dir = mkdtempSync(join(tmpdir(), 'neev-')); const r = run(dir, 'node', [BIN, 'init', 'x', '--yes']); assert.match(r.out, /Approve the guard/); assert.match(r.out, /"baseline" CI job required/); });
 

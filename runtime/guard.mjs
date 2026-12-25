@@ -7,7 +7,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, realpathSync, readFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ROOT, contentFindings, loadConfig } from './check.mjs';
+import { ROOT, contentFindings, isAgreed, isBrief, loadConfig } from './check.mjs';
 
 const real = (p) => { try { return realpathSync(p); } catch { const up = dirname(p); return up === p ? p : join(real(up), basename(p)); } };
 // The rules themselves. Agents may read these files but not change them.
@@ -17,23 +17,37 @@ const ENV_PATH = /(^|\/)\.env(\.(?!example\b|sample\b|template\b|dist\b)[\w-]+)*
 const ENV_IN_SHELL = /(?:^|[\s'"=<(/])\.env(?!\.(?:example|sample|template|dist)\b)(?:\.[\w-]+)?(?=$|[\s'"|;&)>])/;
 
 const COMMANDS = [
-  [/\bgit\b[^|;&\n]*\b(?:commit|push|merge)\b[^|;&\n]*\s--no-verify\b/, 'This skips the checks.', 'Fix what the check reports, then commit normally. If the check is wrong, tell the person.'],
   [/\bcore\.hooksPath\b|\bHUSKY=0\b/i, 'This turns the git hooks off.', 'Leave the hooks on. A person can change them.'],
-  [/\bgit\b[^|;&\n]*\bpush\b(?=[^|;&\n]*(?:\s--force(?!-with-lease)\b|\s-[a-zA-Z]*f\b|\s\+\S))/, 'A force push can erase other people\'s work.', 'Use --force-with-lease on your own branch, or ask the person.'],
-  [/\bgit\b[^|;&\n]*\bpush\b[^|;&\n]*[\s:](?:main|master|production)(?=\s|$|[|;&])/, 'This pushes straight to a protected branch.', 'Push a branch and open a pull request.'],
   [/\b(?:DROP\s+(?:DATABASE|SCHEMA|TABLE)|TRUNCATE)\b/i, 'This destroys data.', 'Write a migration that follows expand, migrate, contract, and let a person run it.', /\b(?:psql|mysql|mariadb|sqlite3|mongosh?|sqlcmd|cockroach|supabase|wrangler|clickhouse(?:-client)?)\b/],
   [/\bDELETE\s+FROM\b(?![\s\S]*\bWHERE\b)/i, 'This deletes every row.', 'Soft-delete the rows you mean, with a WHERE clause.', /\b(?:psql|mysql|mariadb|sqlite3|sqlcmd|cockroach|supabase|wrangler|clickhouse(?:-client)?)\b/],
-  [/\b(?:terraform|tofu|terragrunt|pulumi|cdk|sst)\b[^|;&\n]*\s(?:destroy|remove)\b|\b(?:terraform|tofu|terragrunt)\b[^|;&\n]*\bapply\b[^|;&\n]*-auto-approve/, 'This changes or destroys infrastructure without review.', 'Run a plan and show it to the person.'],
-  [/\bkubectl\b[^|;&\n]*\bdelete\b[^|;&\n]*\b(?:ns|namespace|namespaces|pv|pvc|crd)\b|\bhelm\b[^|;&\n]*\s(?:uninstall|delete)\b/, 'This removes running infrastructure.', 'Ask the person to do this.'],
-  [/\bprisma\s+(?:migrate\s+reset|db\s+push\b[^|;&\n]*--(?:force-reset|accept-data-loss))|\b(?:rails|rake)\s+db:(?:drop|reset)|\bartisan\s+(?:migrate:(?:fresh|reset)|db:wipe)|\bmanage\.py\s+flush\b|\bsupabase\s+db\s+reset\b/, 'This wipes the database.', 'If it is a throwaway local database, ask the person to run it.'],
+  [/\bprisma\s+(?:migrate\s+reset|db\s+push\s[^|;&\n]{0,200}--(?:force-reset|accept-data-loss))|\b(?:rails|rake)\s+db:(?:drop|reset)|\bartisan\s+(?:migrate:(?:fresh|reset)|db:wipe)|\bmanage\.py\s+flush\b|\bsupabase\s+db\s+reset\b/, 'This wipes the database.', 'If it is a throwaway local database, ask the person to run it.'],
 ];
 
 const segments = (c) => c.split(/&&|\|\||[;|\n]/).map((x) => x.trim()).filter(Boolean);
 const words = (seg) => (seg.match(/(?:"[^"]*"|'[^']*'|[^\s"'])+/g) ?? []).map((w) => w.replace(/["']/g, ''));
 const WIDE = /^(?:\/|~|\$HOME|\$\{HOME\}|\.{1,2}|\*|\.git)(?:\/)?\*?$/;
-function wordRules(seg) {
+const name = (x) => x.split('/').pop();
+function wordRules(seg, depth = 0) {
   const w = words(seg); while (/^(?:sudo|env|command|time|\w+=.*)$/.test(w[0] ?? '')) w.shift();
-  if (w[0] === 'git' && w.includes('commit') && w.slice(w.indexOf('commit') + 1).some((x) => /^-[a-zA-Z]*n[a-zA-Z]*$/.test(x))) return ['This skips the checks (-n means --no-verify).', 'Commit without -n.'];
+  if (depth < 3 && /^(?:ba|z|da)?sh$/.test(name(w[0] ?? ''))) for (const inner of w.slice(1).filter((x) => /\s/.test(x)).flatMap(segments)) { const hit = wordRules(inner, depth + 1); if (hit) return hit; }
+  const after = (...tools) => { const i = w.findIndex((x) => tools.includes(name(x))); return i < 0 ? null : w.slice(i + 1); };
+  const git = after('git');
+  if (git) {
+    const has = (...x) => x.some((y) => git.includes(y));
+    if (has('commit', 'push', 'merge', 'rebase', 'am') && has('--no-verify')) return ['This skips the checks.', 'Fix what the check reports, then commit normally. If the check is wrong, tell the person.'];
+    if (has('commit') && git.slice(git.indexOf('commit') + 1).some((x) => /^-[a-zA-Z]*n[a-zA-Z]*$/.test(x))) return ['This skips the checks (-n means --no-verify).', 'Commit without -n.'];
+    if (has('push')) {
+      const args = git.slice(git.indexOf('push') + 1);
+      if (args.some((x) => x === '--force' || /^-[a-zA-Z]*f[a-zA-Z]*$/.test(x) || x.startsWith('+'))) return ['A force push can erase other people\'s work.', 'Use --force-with-lease on your own branch, or ask the person.'];
+      if (args.some((x) => /^(?:[^:]*:)?(?:refs\/heads\/)?(?:main|master|production)$/.test(x))) return ['This pushes straight to a protected branch.', 'Push a branch and open a pull request.'];
+    }
+  }
+  const infra = after('terraform', 'tofu', 'terragrunt', 'pulumi', 'cdk', 'sst');
+  if (infra && (infra.some((x) => x === 'destroy' || x === 'remove') || (infra.includes('apply') && infra.some((x) => /^--?auto-approve/.test(x))))) return ['This changes or destroys infrastructure without review.', 'Run a plan and show it to the person.'];
+  const kube = after('kubectl'), helm = after('helm');
+  if ((kube?.includes('delete') && kube.some((x) => /^(?:ns|namespaces?|pv|pvc|persistentvolumes?|persistentvolumeclaims?|crd)(?:\/|$)/.test(x))) || helm?.some((x) => x === 'uninstall' || x === 'delete')) return ['This removes running infrastructure.', 'Ask the person to do this.'];
+  const docker = after('docker', 'docker-compose', 'podman', 'podman-compose');
+  if (docker && ((docker.includes('down') && docker.some((x) => x === '-v' || x === '--volumes')) || (docker.includes('volume') && docker.some((x) => x === 'rm' || x === 'prune')) || (docker.includes('prune') && docker.includes('--volumes')))) return ['This deletes Docker volumes, and the database lives in one.', 'Use `docker compose down` without -v. Ask the person if the data really should go.'];
   if (w[0] === 'rm' && w.some((x) => /^-[a-zA-Z]*[rR]|^--recursive$/.test(x)) && w.slice(1).some((x) => WIDE.test(x))) return ['This deletes far more than one task needs.', 'Delete specific files by name.'];
   const shown = seg.replace(/--env-file[=\s]+\S+/g, '').replace(/(?:^|\s)(?:source|\.)\s+\S*\.env\S*/g, '');
   if (ENV_IN_SHELL.test(shown) && !/\.(?:git|docker)ignore\b/.test(seg) && !/^(?:ls|test|\[|echo(?!.*>)|git\s+(?:check-ignore|status|rm\s+(?:-\S+\s+)*--cached)|cp\s+\S*\.env\.(?:example|sample|template))(?=\s|$)/.test(seg)) return ['Environment files hold secrets.', 'Read .env.example for the names. Ask the person if you need a value set.'];
@@ -82,6 +96,7 @@ export function evaluate(input, { root = ROOT, cwd = root } = {}) {
     if (PROTECTED.test(path)) return no(`${path} is part of the project's own rules.`, 'Explain to the person what should change and why, and let them edit it.');
     if (ENV_PATH.test(path)) return no('Environment files hold secrets.', 'Add the variable name to .env.example and ask the person to set the value.');
     if (/neev:allow\s+[a-z-]+/i.test(w.text) && !/\.mdx?$/.test(path)) return no('Only a person can add a neev:allow exception.', 'Fix the code instead, or tell the person why an exception is needed.');
+    if (isBrief(path) && isAgreed(w.text)) { let now = ''; try { now = readFileSync(join(root, path), 'utf8'); } catch { /* new file */ } if (!isAgreed(now)) return no('Only a person freezes a feature brief.', 'Leave the status as Draft, show the brief to the person, and ask them to freeze it.'); }
     const added = w.text.split('\n').map((text, n) => ({ line: n + 1, text }));
     const hit = contentFindings({ path, added }, cfg).find((f) => cfg.checks[f.check] === 'block');
     if (hit) return no(`${path}: ${hit.message}`, hit.fix);

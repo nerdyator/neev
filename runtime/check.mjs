@@ -7,7 +7,7 @@
 //   node .neev/check.mjs --release       the whole repo, plus open decisions and unfinished docs
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -27,7 +27,7 @@ export function glob(pattern) {
       else if (c === '*') s += '[^/]*';
       else s += c.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
     }
-    globCache.set(pattern, new RegExp(`^${s}$`, /[A-Z]/.test(pattern) ? '' : 'i')) // a capital makes it exact, so *Test.* does not match latest.ts;
+    globCache.set(pattern, new RegExp(`^${s}$`, /[A-Z]/.test(pattern) ? '' : 'i')); // a capital makes it exact, so *Test.* does not match latest.ts
   }
   return globCache.get(pattern);
 }
@@ -86,6 +86,48 @@ export function createTables(sql) {
   return out;
 }
 
+const IMPORTS = /^\s*(?:import|from|use|using|include|require|require_once|export)\b|\bfrom\s+["']|\b(?:require|import)\s*\(/;
+/** The other module's internals that this line reaches into, or null. Works on paths, dotted names and :: names. */
+export function crossModule(path, text, cfg) {
+  const m = cfg.modules; const here = m && new RegExp(`(?:^|/)${m.folder}/([^/]+)/.`, 'i').exec(path);
+  if (!here || !(IMPORTS.test(text) || (path.endsWith('.go') && /^\s*(?:[\w.]+\s+)?"[^"]+"\s*$/.test(text)))) return null;
+  const refs = [...text.matchAll(/["'`]([^"'`\s]+)["'`]/g)].map(([, r]) => (r.startsWith('.') ? posix.join(posix.dirname(path), r) : r));
+  const up = /^\s*from\s+(\.+)([\w.]*)\s+import\b/.exec(text); if (up) refs.push(posix.join(posix.dirname(path), '../'.repeat(up[1].length - 1), up[2].replaceAll('.', '/')));
+  if (!refs.length) refs.push(...(text.match(/\w+(?:(?:\.|::|\\)\w+)+/g) ?? []).map((r) => r.replace(/::|[.\\]/g, '/')));
+  const target = new RegExp(`(?:^|/)${m.folder}/([^/]+)(?:/(.+))?$`, 'i');
+  for (const r of refs) {
+    const t = target.exec(r); if (!t || !t[2]) continue;
+    const other = t[1].toLowerCase(), entry = t[2].split('/')[0].replace(/\.(?:m?[jt]sx?|vue|svelte|py|rb|php|go|dart)$/i, '');
+    if (other !== here[1].toLowerCase() && !matches(other, m.shared) && !matches(entry, m.public)) return { from: here[1], to: t[1], entry: t[2] };
+  }
+  return null;
+}
+
+const DATA_PORTS = '5432|3306|1433|1521|27017|6379|9200|5672|15672|9092|11211|8123|26257';
+function containerFindings(path, added, whole, push) {
+  const docker = /(?:^|\/)(?:Dockerfile|Containerfile)[^/]*$|\.(?:Dockerfile|Containerfile)$/i.test(path), compose = /(?:^|\/)(?:docker-)?compose[^/]*\.ya?ml$/i.test(path);
+  if (!docker && !compose) return;
+  const stages = new Set([...whole.matchAll(/^\s*FROM\s.*\sAS\s+(\S+)/gim)].map((m) => m[1].toLowerCase()));
+  const loose = (img) => img !== 'scratch' && !img.includes('$') && !img.includes('@') && !stages.has(img.toLowerCase()) && (!/:[^/]+$/.test(img) || img.endsWith(':latest'));
+  for (const { line, text } of added) {
+    const t = text.replace(/(^|\s)#.*$/, ''); const unsafe = (msg, fix) => push('container-unsafe', line, msg, fix);
+    const img = (docker ? /^\s*FROM\s+(?:--\S+\s+)*(\S+)/i : /^\s+image:\s*["']?([^\s"']+)/).exec(t)?.[1];
+    if (img && loose(img)) push('container-hygiene', line, `Image "${img}" can change under you.`, 'Pin a version, for example postgres:18.');
+    if (docker) {
+      if (/^\s*(?:COPY|ADD)\b.*[\s/]\.env(?!\.example)(?:[.\s]|$)/i.test(t)) unsafe('This copies an environment file into the image.', 'Pass values when the container starts.');
+      if (/^\s*(?:ENV|ARG)\s+\w*(?:PASSWORD|SECRET|TOKEN|API_?KEY|PRIVATE_?KEY)\w*(?:=|\s+)(?!["']?\$)\S/i.test(t)) unsafe('This stores a secret in the image, where anyone who can pull it can read it.', 'Pass it when the container starts, or use a build secret mount.');
+    } else {
+      if (/^\s+privileged:\s*true/.test(t)) unsafe('A privileged container can take over the server.', 'Remove it, or add only the one capability the app needs.');
+      if (/docker\.sock/.test(t)) unsafe('Mounting the Docker socket gives this container control of the server.', 'Find another way, or have a person add an exception.');
+      if (new RegExp(`^\\s*-\\s*["']?(?!127\\.0\\.0\\.1:|\\[?::1)(?:[\\d.]+:)?(?:\\d+|\\$\\{[^}]+\\}):(?:${DATA_PORTS})(?:/tcp)?["']?\\s*$`).test(t)) unsafe('This publishes a data store to the network, past a host firewall such as ufw.', 'Remove the port. Other containers reach it by service name. For local tools use "127.0.0.1:5432:5432".');
+    }
+  }
+  if (docker && /^\s*FROM\s/im.test(whole)) {
+    const last = whole.slice(whole.search(/^\s*FROM\s(?![\s\S]*^\s*FROM\s)/im)); const users = [...last.matchAll(/^\s*USER\s+(\S+)/gim)];
+    if (!/^\s*FROM\s.*(?:nonroot|unprivileged|rootless)/im.test(last) && (!users.length || /^(?:root|0)(?::|$)/.test(users.at(-1)[1]))) push('container-hygiene', added.at(-1)?.line, 'The app runs as root inside the container.', 'Add a USER line with a non-root user at the end of the last stage.');
+  }
+}
+
 export function contentFindings(file, cfg) {
   const found = []; const { path, added } = file;
   const push = (check, line, message, fix) => { if (!allowed(file, line, check)) found.push({ check, path, line, message, fix }); };
@@ -102,18 +144,23 @@ export function contentFindings(file, cfg) {
       if (re.test(text)) { push('secrets', line, `This looks like a ${name}.`, 'Remove it, rotate the key if it is real, and read it from the environment or secret manager.'); break; }
     }
     if (!isCode || isTest) continue;
+    const reach = crossModule(path, text, cfg);
+    if (reach) push('module-boundary', line, `Module "${reach.from}" reaches into "${reach.to}" (${reach.entry}).`, `Use what "${reach.to}" offers in its ${cfg.modules.public[0]}, or an event. If something is missing there, add it to that module's ${cfg.modules.public[0]}.`);
     const bare = path.endsWith('.sql') ? text.replace(/--.*$/, '') : text;
     if (cfg.softDelete && !inUndo(line)) {
       const del = /\b(?:DELETE\s+FROM|TRUNCATE(?:\s+TABLE)?)\s+(?:ONLY\s+)?((?:["'`[]?\w+["'`\]]?\.)*["'`[]?\w+["'`\]]?)/i.exec(bare);
       if (del && !matches(unquote(del[1]), cfg.exempt.hardDelete)) push('hard-delete', line, `This permanently deletes rows from "${unquote(del[1])}".`, 'Set deleted_at and deleted_by instead. If rows here are meant to expire, a person adds the table to exempt.hardDelete in .neev/config.json.');
       else if (!del && /\b(?:deleteMany|delete_all|destroy_all|destroyAll|forceDelete|force_delete|hard_?delete|bulk_?delete)\b\s*[(!.]?|\bprisma\.\w+\.delete\(/i.test(bare)) push('hard-delete-orm', line, 'This ORM call may permanently delete rows.', 'Use the soft-delete helper, or confirm the table is meant to be purged.');
     }
+    if (cfg.brand?.length && !matches(path, cfg.paths.notCode)) { const b = cfg.brand.find((n) => n.length > 3 && new RegExp(`(["'\`])(?:(?!\\1).)*(?<![\\w./@-])${n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w./-])|>[^<{]*\\b${n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b[^<{]*<`).test(bare) && !IMPORTS.test(bare)); if (b) push('brand-in-code', line, `The brand name "${b}" is typed into the code.`, 'Read it from the customer\'s brand settings, so a white-label customer sees their own.'); }
     const drop = /\bDROP\s+(TABLE|COLUMN|SCHEMA|DATABASE)\b|\bRENAME\s+(?:COLUMN\b|TO\b)|\bALTER\s+COLUMN\s+\S+\s+(?:SET\s+DATA\s+)?TYPE\b/i.exec(bare) ?? (matches(path, cfg.paths.migrations) ? /\b(?:drop_?column|remove_?column|rename_?column|drop_?table|rename_?table|(?:Remove|Rename)Field|DeleteModel|RenameModel)\b/i.exec(bare) : null);
     if (drop && !inUndo(line) && (matches(path, cfg.paths.migrations) || path.endsWith('.sql')) && !/(?:^|[/._-])down(?:[/._-]|$)/i.test(path)) push('destructive-migration', line, `"${drop[0]}" breaks the version that is still running and cannot be rolled back.`, 'Expand first (add the new shape, backfill, switch reads) and remove the old shape in a later release.');
     // Fixed words inside quotes are fine ("Password reset sent"); variables and interpolated values are not.
     const logged = LOGCALL.exec(bare); const args = logged && bare.slice(logged.index + logged[0].length).replace(/"[^"{$]*"|'[^'{$]*'|`[^`$]*`/g, (q, at, all) => (/^\s*:/.test(all.slice(at + q.length)) ? q : ''));
     if (args && SENSITIVE.test(args.replace(/([a-z])([A-Z])/g, '$1_$2'))) push('log-sensitive', line, 'This log line may contain a secret or personal data.', 'Log an ID, or pass the value through the redaction helper.');
   }
+
+  if (!/\.mdx?$/.test(path)) containerFindings(path, added, code, push);
 
   if (isCode && !isTest && (path.endsWith('.sql') || /\bCREATE\s+TABLE\b/i.test(code))) for (const t of createTables(code)) {
     if (file.lines && ![...addedLines].some((n) => n >= t.line && n <= t.line + t.columns.length + 4)) continue;
@@ -163,7 +210,24 @@ const ENV_USE = [/process\.env\.([A-Z][A-Z0-9_]+)/g, /process\.env\[["']([A-Z][A
 const ENV_SKIP = new Set(['NODE_ENV', 'CI', 'HOME', 'PATH', 'PORT', 'TZ', 'DEV', 'PROD', 'MODE', 'SSR', 'BASE_URL', 'NO_COLOR']);
 const HOST_SKIP = /(?:^|\.)(?:example\.(?:com|org|net)|localhost|w3\.org|schema\.org|json-schema\.org|json\.schemastore\.org|test|invalid|local|internal|github\.com|npmjs\.org|mozilla\.org|apache\.org|opensource\.org|rfc-editor\.org|ietf\.org)$|^\d|^\$|^localhost/i;
 
-function changeFindings({ files, changed }, cfg, mode) {
+const section = (t, h) => new RegExp(`^##\\s*${h}[ \\t]*\\n([\\s\\S]*?)(?=^##\\s|(?![\\s\\S]))`, 'mi').exec(t)?.[1].trim();
+export const briefStatus = (t) => /^-?\s*\*{0,2}Status:?\*{0,2}:?\s*\**\s*(\w+)/mi.exec(t ?? '')?.[1].toLowerCase();
+export const isAgreed = (t) => ['frozen', 'building', 'live'].includes(briefStatus(t));
+export const isBrief = (p) => /(?:^|\/)docs\/features\/(?!README|template)[^/]+\.md$/i.test(p);
+/** A feature brief may be incomplete while it is a draft. Once frozen it must be complete, and a change to its scope must be recorded. */
+export function briefProblems(now, before, wanted) {
+  const out = [];
+  if (!briefStatus(now)) return [['The brief has no status.', 'Add "- **Status:** Draft", or Frozen with a date and a name.']];
+  if (!isAgreed(now)) return isAgreed(before) ? [['A frozen brief went back to draft.', 'Keep it frozen and record the change under "Scope changes".']] : [];
+  const blank = (x) => !x || /TODO\(neev\)/.test(x) || !x.replace(/<!--[\s\S]*?-->/g, '').replace(/^\s*-\s*\*\*[^*]+\*\*\s*$/gm, '').trim();
+  for (const h of wanted) if (blank(section(now, h))) out.push([`The brief is frozen, but "${h}" is not answered.`, 'Answer it. "None" or "No change" is a good answer when it is true.']);
+  for (const l of now.matchAll(/^\s*-\s*\*\*([^*]+?):?\*\*:?[ \t]*$(?!\n[ \t]+\S)/gm)) out.push([`The brief is frozen, but "${l[1]}" is not answered.`, 'Answer it. "None" or "No change" is a good answer when it is true.']);
+  const rows = (t) => (section(t, 'Scope changes') ?? '').split('\n').filter((l) => /^\s*\|/.test(l) && /\w/.test(l)).length;
+  if (isAgreed(before) && section(before, 'Scope') !== section(now, 'Scope') && rows(now) <= rows(before)) out.push(['The scope changed after it was frozen, and the change is not recorded.', 'Add a row under "Scope changes": date, what changed, why, effect on the plan, who agreed.']);
+  return out;
+}
+
+function changeFindings({ files, changed }, cfg, mode, base) {
   const out = []; const push = (check, path, message, fix, line) => out.push({ check, path, line, message, fix });
   const read = (p) => { try { return readFileSync(join(ROOT, p), 'utf8'); } catch { return ''; } };
   const source = changed.filter((p) => CODE.test(p) && !OWN.test(p) && !matches(p, cfg.paths.tests) && !matches(p, cfg.paths.migrations) && !matches(p, cfg.paths.notCode));
@@ -191,6 +255,10 @@ function changeFindings({ files, changed }, cfg, mode) {
     }
   }
 
+  for (const p of changed) if (isBrief(p)) {
+    const old = mode === 'all' ? null : tryGit(['show', `${mode === 'base' ? (tryGit(['merge-base', base, 'HEAD'])?.trim() || base) : 'HEAD'}:${p}`]);
+    for (const [message, fix] of briefProblems(read(p), old, cfg.brief ?? [])) push('feature-brief', p, message, fix);
+  }
   for (const p of changed) if (/^docs\/decisions\/\d{4}-.*\.md$/.test(p)) {
     const t = read(p); const missing = ['Status', 'Context', 'Decision', 'Options considered', 'Consequences'].filter((h) => !new RegExp(`(^##\\s*${h}\\b)|(^-?\\s*\\*{0,2}${h}\\*{0,2}:)`, 'mi').test(t));
     if (t && missing.length) push('adr-format', p, `The decision record has no ${missing.join(', ')} section.`, 'Follow docs/decisions/template.md.');
@@ -231,7 +299,7 @@ function repoFindings(cfg, release) {
 
 export function runChecks({ mode = 'working', base, release = false } = {}) {
   const cfg = loadConfig(); const change = collect(mode, base);
-  const all = [...change.files.filter((f) => !BINARY.test(f.path)).flatMap((f) => contentFindings(f, cfg)), ...changeFindings(change, cfg, mode), ...repoFindings(cfg, release)];
+  const all = [...change.files.filter((f) => !BINARY.test(f.path)).flatMap((f) => contentFindings(f, cfg)), ...changeFindings(change, cfg, mode, base), ...repoFindings(cfg, release)];
   const today = new Date().toISOString().slice(0, 10);
   const waived = (f) => (cfg.waivers ?? []).some((w) => w.check === f.check && w.reason && w.owner && w.expires >= today && (!w.paths || matches(f.path, w.paths)));
   const kept = all.filter((f) => !waived(f)).map((f) => ({ ...f, level: cfg.checks[f.check] ?? 'warn' })).filter((f) => f.level !== 'off');
@@ -249,7 +317,7 @@ export function format({ blocks, warns, allows, files }, { color = false } = {})
 }
 
 // Real paths, or a symlinked folder would pass without checking. OpenCode's argv[1] is not a file on disk, so this must not throw.
-const real = (p) => { try { return realpathSync(p); } catch { return p; } };
+export const real = (p) => { try { return realpathSync(p); } catch { return p; } };
 if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.url))) {
   const args = process.argv.slice(2); const at = args.indexOf('--base');
   const release = args.includes('--release');

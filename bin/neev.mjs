@@ -2,10 +2,11 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
-import { COMMANDS, LATER, QUESTIONS, labelOf, optionOf, resolve as resolveAnswers, visible } from '../lib/questions.mjs';
+import { COMMANDS, LATER, QUESTIONS, hasContainers, optionOf, resolve as resolveAnswers, visible } from '../lib/questions.mjs';
 import { RULES, rulesFor } from '../lib/rules.mjs';
 import { VERSION, configFor, render } from '../lib/render.mjs';
 import { apply } from '../lib/apply.mjs';
+import { apps, containerCommands } from '../lib/containers.mjs';
 import { adrs, baselineTables } from '../lib/docs.mjs';
 import * as ui from '../lib/prompt.mjs';
 
@@ -27,7 +28,9 @@ const flag = (n) => { const i = argv.indexOf(n); return i >= 0 ? (argv.splice(i,
 const value = (n) => { const i = argv.indexOf(n); if (i < 0) return undefined; const [, v] = argv.splice(i, 2); if (!v) throw new Error(`${n} needs a value.`); return v; };
 const git = (cwd, ...a) => { try { return execFileSync('git', a, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch { return null; } };
 const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
-const load = (root) => { const p = join(root, '.neev/answers.json'); if (!existsSync(p)) throw new Error('No Neev project here. Run `neev init` first.'); return resolveAnswers(JSON.parse(readFileSync(p, 'utf8'))); };
+const load = (root) => { const p = join(root, '.neev/answers.json'); if (!existsSync(p)) throw new Error('No Neev project here. Run `neev init` first.'); const had = JSON.parse(readFileSync(p, 'utf8'));
+  // A question added in a newer Neev is an open decision for an older project, never a silent default.
+  const a = resolveAnswers(had); const fresh = QUESTIONS.filter((q) => q.adr && had[q.id] === undefined && a[q.id] !== undefined).map((q) => q.id); return fresh.length ? resolveAnswers({ ...had, ...Object.fromEntries(fresh.map((id) => [id, LATER])) }) : a; };
 
 /** Best guess at the stack and commands, so an existing repo needs fewer answers. */
 function detect(root) {
@@ -55,10 +58,10 @@ async function interview(raw, found) {
     a[q.id] = q.type === 'text' ? await ui.text(q.ask, def) : await ui.choose(q.ask, q.options, { multi: q.type === 'multi', def, later: Boolean(q.adr) });
     if (q.id === 'kinds' && !a.kinds.length) a.kinds = [...q.def];
   }
-  const commands = { ...found.commands };
+  const commands = { ...containerCommands(resolveAnswers(a)), ...found.commands };
   if (!raw.__commands) {
     console.log(`\n${ui.bold(ui.cyan('Commands'))} ${ui.dim('leave empty if you do not know yet')}`);
-    for (const [k, label] of COMMANDS) commands[k] = await ui.text(label, commands[k] ?? '');
+    for (const [k, label, quiet] of COMMANDS) if (!quiet) commands[k] = await ui.text(label, commands[k] ?? '');
   }
   return { answers: resolveAnswers(a), commands };
 }
@@ -101,7 +104,7 @@ async function init() {
   const open = QUESTIONS.filter((q) => answers[q.id] === LATER);
   console.log(`${ui.green('✓')} ${rulesFor(answers).length} of ${RULES.length} rules apply. See docs/baseline.md.`);
   if (open.length) console.log(`${ui.yellow('!')} Open decisions: ${open.map((q) => q.adr).join(', ')}. Run \`neev decide\`.`);
-  console.log(`\n${ui.bold('Next')}\n  1. Set any missing commands in .neev/config.json${commands.test ? '' : ' (test is empty)'}\n  2. Commit: git add -A && git commit -m "chore: start on the Neev baseline"\n${answers.harnesses.length ? '  3. Approve the guard once in each agent. docs/onboarding.md says how\n' : ''}  4. ${answers.gitHost === 'other' ? 'Run node .neev/check.mjs --base <main> in your CI and make it required' : 'Make the "baseline" CI job required on the main branch. Without that, every check can be skipped'}\n`);
+  console.log(`\n${ui.bold('Next')}\n  1. Set any missing commands in .neev/config.json${commands.test ? '' : ' (test is empty)'}\n  2. Commit: git add -A && git commit -m "chore: start on the Neev baseline"${hasContainers(answers) && apps(answers).length ? '\n     Try it now: cp .env.example .env && docker compose up --build. Placeholders answer until your apps exist' : ''}\n${answers.harnesses.length ? '  3. Approve the guard once in each agent. docs/onboarding.md says how\n' : ''}  4. ${answers.gitHost === 'other' ? 'Run node .neev/check.mjs --base <main> in your CI and make it required' : 'Make the "baseline" CI job required on the main branch. Without that, every check can be skipped'}\n`);
 }
 
 async function decide() {
@@ -115,8 +118,8 @@ async function decide() {
   for (const q of open.filter((x) => next[x.id] !== LATER)) {
     const slugged = Object.entries(old).find(([, d]) => d.question === q.id)[0].replace(/^.*\/\d{4}-/, ''); const file = readdirSync(dir).find((f) => f.endsWith(slugged));
     const text = Object.values(adrs(next, who, today())).find((d) => d.question === q.id).text; done++;
-    if (!file) { console.log(`${ui.yellow('!')} No record found for ${q.adr}. Add one by hand.`); continue; }
-    writeFileSync(join(dir, file), text.replace(/^# \d{4}/, `# ${file.slice(0, 4)}`)); console.log(`${ui.green('✓')} ${q.adr}: ${optionOf(q.id, next[q.id]).label}`);
+    const target = file ?? `${String(Math.max(0, ...readdirSync(dir).map((f) => Number(/^\d{4}(?=-)/.exec(f)?.[0] ?? 0))) + 1).padStart(4, '0')}-${slugged}`;
+    writeFileSync(join(dir, target), text.replace(/^# \d{4}/, `# ${target.slice(0, 4)}`)); console.log(`${ui.green('✓')} ${q.adr}: ${optionOf(q.id, next[q.id]).label}`);
   }
   if (done) sync(root, next, before);
 }
@@ -124,12 +127,21 @@ async function decide() {
 function sync(root, a, before = a, force = false) {
   const p = join(root, '.neev/config.json'); const cfg = JSON.parse(readFileSync(p, 'utf8')); const was = configFor(before), now = configFor(a);
   // Follow the answers, but keep every setting a person changed by hand.
-  for (const k of ['softDelete', 'auditColumns', 'tenantColumn', 'releaseDocs', 'checks']) if (JSON.stringify(cfg[k]) === JSON.stringify(was[k])) cfg[k] = now[k];
+  for (const k of ['softDelete', 'auditColumns', 'tenantColumn', 'releaseDocs', 'modules', 'brief', 'brand', 'coverage']) if (cfg[k] === undefined || JSON.stringify(cfg[k]) === JSON.stringify(was[k])) cfg[k] = now[k];
+  for (const [k, v] of Object.entries(now.checks)) if (cfg.checks[k] === undefined || cfg.checks[k] === was.checks[k]) cfg.checks[k] = v;
+  for (const [k, v] of Object.entries(now.commands)) if (!cfg.commands[k] || cfg.commands[k] === was.commands[k]) cfg.commands[k] = v || cfg.commands[k] || '';
   if (JSON.stringify(cfg.paths?.contract) === JSON.stringify(was.paths.contract)) cfg.paths.contract = now.paths.contract;
+  // Before 0.3.0 this pattern also matched every file under services/api.
+  if (cfg.paths?.api?.includes('**/api/**')) cfg.paths.api = [...new Set(cfg.paths.api.flatMap((x) => (x === '**/api/**' ? now.paths.api.filter((y) => /\/api\/\*\*$/.test(y)) : [x])))];
   cfg.neev = VERSION; writeFileSync(p, JSON.stringify(cfg, null, 2) + '\n');
   const files = render(a, { config: cfg, who: git(root, 'config', 'user.name') || 'the project lead', date: today() });
-  // Records and starter documents belong to the team after init. Sync only adds a new contract or folder if it is missing.
-  for (const path of Object.keys(files)) if (files[path].how === 'once' && (/^docs\/decisions\/\d/.test(path) || path.endsWith('.gitkeep') || path === '.neev/config.json')) delete files[path];
+  // Records and starter documents belong to the team after init. Sync adds a record only for a question this project never had, under the next free number.
+  const dir = join(root, 'docs/decisions'); const records = existsSync(dir) ? readdirSync(dir).filter((f) => /^\d{4}-/.test(f)) : []; let n = Math.max(0, ...records.map((f) => Number(f.slice(0, 4))));
+  for (const [path, file] of Object.entries(files)) {
+    if (file.how !== 'once') continue; const record = /^docs\/decisions\/\d{4}(-.+)$/.exec(path);
+    if (record || path.endsWith('.gitkeep') || path === '.neev/config.json') delete files[path];
+    if (record && !records.some((f) => f.endsWith(record[1]))) { const id = String(++n).padStart(4, '0'); files[`docs/decisions/${id}${record[1]}`] = { ...file, text: file.text.replace(/^# \d{4}/, `# ${id}`) }; }
+  }
   const res = apply(root, files, { force }); res.kept = res.kept.filter((x) => files[x].how === 'write'); summary(res, false);
 }
 

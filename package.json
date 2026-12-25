@@ -1,6 +1,6 @@
 {
   "name": "create-neev",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "description": "Start any project on a solid engineering baseline: decisions, docs, skills, hooks and CI for Claude Code, Codex, OpenCode and Pi.",
   "type": "module",
   "bin": {
