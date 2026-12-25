@@ -1,6 +1,6 @@
 # Neev (नींव)
 
-*Neev* means foundation. It asks a project lead about 31 questions, then sets up the repo: folders, documents, decision records, an API contract, git hooks, CI, and the same rules for Claude Code, Codex, OpenCode and Pi.
+*Neev* means foundation. It asks a project lead about 31 questions, then sets up the repo: folders, documents, decision records, an API contract, git hooks, CI, and the same rules for Claude Code, Antigravity, Codex, OpenCode and Pi.
 
 It does not choose or install a language or framework. It needs Node.js 20 or newer and git, and has no dependencies.
 
@@ -16,6 +16,8 @@ It is not on npm yet, so do not run `npx create-neev`: until we publish that nam
 | Command | What it does |
 | --- | --- |
 | `neev init [folder]` | Ask, then set up. Safe in an existing repo: your files are kept |
+| `neev planner` | Print the planning prompt for ChatGPT, Claude, Gemini, DeepSeek or any other chat |
+| `neev init --kickoff k.md` | Set up the repo from the kick-off that chat wrote |
 | `neev init --answers a.json` | No questions. For scripts and coding agents |
 | `neev decide` | Answer what was left as "decide later" |
 | `neev sync` | Rebuild generated files after changing answers or upgrading Neev |
@@ -26,12 +28,31 @@ Everything the project needs is copied into its `.neev/` folder, so it keeps wor
 
 To start a project by talking to a coding agent, copy `skills/neev-start` to `~/.agents/skills/` and `~/.claude/skills/`.
 
+## Start from a planning chat
+
+For new projects, when you want to think the idea through before any repo exists.
+
+1. Start a new conversation in any chat assistant, and paste or attach [neev-planner.md](neev-planner.md). `neev planner` prints the same text.
+2. Talk the project through. The chat ends by writing `kickoff.md`: scope, open questions, phases and the Neev settings.
+3. `npx github:nerdyator/neev init my-app --kickoff kickoff.md`. If something is missing or contradicts itself, you get a list to paste back into the chat. With `neev` installed on a Mac, you can copy the file in the chat and run `pbpaste | neev init my-app --kickoff -`.
+4. Give your coding agent the short prompt it prints. The guidelines are in the repo, so the prompt does not repeat them.
+
+In the project, `node .neev/kickoff.mjs` shows where the plan stands and prints the next prompt. `node .neev/kickoff.mjs approve` is how a person approves the plan, and later accepts each phase.
+
+| Rule | How it is held |
+| --- | --- |
+| No code while the plan is a draft | Guard and commit check |
+| Only a person approves the plan or accepts a phase | Guard. Git cannot tell who typed, so a reviewer checks this in the pull request |
+| One phase at a time, and only after the one before is accepted | Guard and commit check |
+| No phase starts with unanswered questions | Guard and commit check |
+| A scope change after approval is written down | Commit check |
+
 ## How the rules are enforced
 
 | Layer | Where | Strength |
 | --- | --- | --- |
 | Instructions | `AGENTS.md`, `.agents/skills/`, `.claude/skills/` | Advice. A model can ignore it |
-| Agent guard | `.claude/settings.json`, `.codex/hooks.json`, `.opencode/plugins/`, `.pi/extensions/` | Stops the tool call. Off until a person approves it in Claude Code, Codex and Pi. A guardrail, not a security boundary |
+| Agent guard | `.claude/settings.json`, `.agents/hooks.json`, `.codex/hooks.json`, `.opencode/plugins/`, `.pi/extensions/` | Stops the tool call. Off until a person approves it in Claude Code, Codex, Pi and the Antigravity app. A guardrail, not a security boundary |
 | Git hooks | `.githooks/` | Stops the commit. A person can still skip it |
 | CI | `.github/workflows/neev.yml` | The real gate, **once you make the `baseline` job required** |
 
@@ -62,17 +83,21 @@ Modules are not containers. To handle more load, first run more copies of the wh
 
 ## Upgrading an older project
 
-Run `neev sync`, then `neev decide`. New decisions, such as backend structure or white label, are asked instead of assumed. Your own documents are never rewritten, so new parts of the pull-request template and the API contract have to be copied by hand. Check `audiences` and `alerts` in `.neev/answers.json`: they start as "admin" and "slack".
+Run `neev sync`, then `neev decide`. New decisions, such as backend structure or white label, are asked instead of assumed. To add Antigravity, put `"antigravity"` in `harnesses` in `.neev/answers.json` and run `neev sync` again. Your own documents are never rewritten, so new parts of the pull-request template and the API contract have to be copied by hand. Check `audiences` and `alerts` in `.neev/answers.json`: they start as "admin" and "slack".
 
 ## Change it for your company
 
-- Rules: `lib/rules.mjs`. Questions and options: `lib/questions.mjs`. Skills: `lib/skills.mjs`. Containers: `lib/containers.mjs`. Documents: `lib/docs.mjs`.
+- Rules: `lib/rules.mjs`. Questions and options: `lib/questions.mjs`. Skills: `lib/skills.mjs`. Planner: `lib/planner.mjs`, then `npm run planner` to rebuild `neev-planner.md`. Containers: `lib/containers.mjs`. Documents: `lib/docs.mjs`.
 - One project only: edit its `.neev/config.json` to change a check's level (`block`, `warn`, `off`), exempt a table, or add a waiver with an owner and an expiry date.
 - Run `npm test` after any change.
 
 ## Tested with
 
 On macOS, each agent was run against a scripted model that tried `git commit --no-verify` in a fresh Neev project. The guard stopped it in Claude Code 2.1.355, Codex 0.179.0, OpenCode 1.19.6 and 2.6.6, and Pi 1.11.0. These tools change their hook formats often, so test again after a major upgrade. Windows is not tested. OpenCode v1 needs 1.18.29 or newer.
+
+On Linux, the same five builds then tried to write code while the plan was a draft, and to approve the plan themselves. The guard stopped both in each of them.
+
+Antigravity was **not** run. Its hook is built and tested against the format in its documentation. Do the test in `docs/onboarding.md` once before you rely on it: when a hook breaks, Antigravity carries on without it.
 
 The Compose setup was run with Docker 29.10 and Compose 5.8, using stand-ins for the official images, because Docker Hub was not reachable from the test machine. Coverage was tested with real reports from Node, Python and Go, and with samples for JaCoCo and Clover.
 

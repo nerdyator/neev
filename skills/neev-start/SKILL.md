@@ -7,6 +7,8 @@ description: Start a new project, or bring an existing repo onto the Neev engine
 
 You run the interview in chat; the `neev` tool writes the files. Never write them by hand.
 
+**If the person already has a `kickoff.md` from a planning chat,** skip the interview. Run `npx github:nerdyator/neev init <folder> --kickoff <file>`. If it lists problems, show them to the person; do not invent the missing parts. Then follow the skill neev-run-kickoff in the new project.
+
 1. Run `npx github:nerdyator/neev questions`. It prints every question with its options, default, what each option fits and what it costs.
 2. Ask what they are building, for whom, how serious it is, what the most sensitive data is, and who else uses it: admins, partners, agencies, or customers who want their own brand. For an existing repo, read it first and skip what you can already see.
 3. For the remaining questions, recommend one answer each with a one-line reason from **this** project. Show them together in one table and ask what they want to change. Do not ask 31 questions one by one.
