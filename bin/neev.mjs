@@ -80,6 +80,7 @@ function summary(res, dry) {
 async function init() {
   const yes = flag('--yes'), dry = flag('--dry-run'), file = value('--answers'), plan = value('--kickoff');
   const bad = argv.find((x) => x.startsWith('-')); if (plan && (file || yes)) throw new Error('Use --kickoff on its own: the answers are inside it.'); if (bad) throw new Error(`Unknown option ${bad}. Run \`neev help\`.`);
+  if (argv.length > 1) throw new Error(`I expected one folder, but got "${argv.join('" and "')}". If you used npm create, put -- before the options: npm create neev@latest ${argv[0]} -- --kickoff kickoff.md`);
   const root = resolve(argv[0] ?? '.'); const found = detect(root);
   if (existsSync(join(root, '.neev/answers.json'))) throw new Error('This project already uses Neev. Use `neev decide` for open questions or `neev sync` to rebuild.');
   const kick = plan ? readKickoff(plan) : null;
