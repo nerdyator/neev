@@ -87,6 +87,38 @@ export function createTables(sql) {
   return out;
 }
 
+const NAME = '((?:["\'`[]?\\w+["\'`\\]]?\\.)*["\'`[]?\\w+["\'`\\]]?)';
+const HARD_DELETE = new RegExp(`\\b(?:DELETE\\s+FROM|TRUNCATE(?:\\s+TABLE)?)\\s+(?:ONLY\\s+)?(?!(?:TABLE|ONLY)\\b)${NAME}`, 'i');
+const HASH_COMMENTS = /\.(py|rb|sh|bash|exs?|r|graphql|gql)$/i;
+// Each pattern steps over strings, so that "src/*" or "https://" does not start a comment. None can rescan the text, so huge files stay fast.
+const STRINGS = `"[^"\\\\\\n]*(?:\\\\.[^"\\\\\\n]*)*"?|'[^'\\\\\\n]*(?:\\\\.[^'\\\\\\n]*)*'?`, SQL_NOTE = '(?<!\\S)--(?!\\S)[^\\n]*';
+const MASK = {
+  sql: new RegExp(`${STRINGS}|/\\*[\\s\\S]*?(?:\\*/|$)|--[^\\n]*`, 'g'),
+  hash: new RegExp(`${STRINGS}|/\\*.{0,200}?\\*/|(?<!\\S)#[^\\n]*|${SQL_NOTE}`, 'g'),
+  slash: new RegExp(`${STRINGS}|/\\*[\\s\\S]*?(?:\\*/|$)|(?<!:)//[^\\n]*|${SQL_NOTE}`, 'g'),
+};
+/** The text with its comments turned into spaces, so every position and line number stays the same. */
+const maskComments = (path, text) => text.replace(MASK[/\.sql$/i.test(path) ? 'sql' : HASH_COMMENTS.test(path) ? 'hash' : 'slash'], (m) => (/^["']/.test(m) ? m : m.replace(/[^\n]/g, ' ')));
+// Where a statement can start and how it can go on. This tells "delete\nfrom orders where" from a sentence that happens to say "delete\nfrom the list".
+const STARTS = /(?:^|[;"'`()$]|<<[~-]?["']?\w+["']?|\b(?:begin|then|else|loop|do|as))\s*$/i;
+const GOES_ON = /^\s*(?:(?:as\s+)?\w+\s*)??(?:$|[;"'`)]|\b(?:where|using|returning|order|limit|cascade|restrict|restart|continue)\b)/i;
+/** Hard deletes whose keywords and table name are on more than one line: { table, from, to }, counted from line 1 of the text. */
+function splitDeletes(path, code) {
+  if (!/\b(?:DELETE|TRUNCATE)\b/i.test(code)) return [];
+  const text = maskComments(path, code), out = []; let line = 1, at = 0;
+  for (const m of text.matchAll(new RegExp(HARD_DELETE, 'gi'))) {
+    if (!m[0].includes('\n')) continue;
+    const end = m.index + m[0].length;
+    const certain = /^(?:DELETE\s+FROM|TRUNCATE\s+TABLE)\b/.test(m[0]); // capitals: SQL, not prose
+    const shaped = () => STARTS.test(text.slice(Math.max(0, m.index - 200), m.index)) && GOES_ON.test(text.slice(end, end + 200));
+    const cssClass = /^truncate\s+(?!table\b)/.test(m[0]) && !/\.sql$/i.test(path); // class="truncate\n flex"
+    if (!certain && (cssClass || !shaped())) continue;
+    for (; at < m.index; at++) if (text[at] === '\n') line++;
+    out.push({ table: unquote(m[1]), from: line, to: line + m[0].split('\n').length - 1 });
+  }
+  return out;
+}
+
 const IMPORTS = /^\s*(?:import|from|use|using|include|require|require_once|export)\b|\bfrom\s+["']|\b(?:require|import)\s*\(/;
 /** The other module's internals that this line reaches into, or null. Works on paths, dotted names and :: names. */
 export function crossModule(path, text, cfg) {
@@ -139,6 +171,8 @@ export function contentFindings(file, cfg) {
   const undo = (file.lines ?? added.map((a) => a.text)).findIndex((t) => /^\s*--\s*(?:\+\w+\s+down|migrate:down|down\b)|\bdef down(?:grade)?\b|\bdown\s*(?:\(|=|:)/i.test(t));
   const inUndo = (line) => undo >= 0 && line > undo; // the rollback half of a migration may drop things
 
+  const hardDelete = (line, table) => { if (!matches(table, cfg.exempt.hardDelete)) push('hard-delete', line, `This permanently deletes rows from "${table}".`, 'Set deleted_at and deleted_by instead. If rows here are meant to expire, a person adds the table to exempt.hardDelete in .neev/config.json.'); };
+
   for (const { line, text } of added) {
     if (!/^\.neev\/.*\.mjs$/.test(path)) for (const [name, re] of SECRETS) {
       if (name === 'hard-coded secret' && (isTest || !/\.(\w+)$/.test(path) || /\.(md|mdx)$/.test(path))) continue;
@@ -149,9 +183,9 @@ export function contentFindings(file, cfg) {
     if (reach) push('module-boundary', line, `Module "${reach.from}" reaches into "${reach.to}" (${reach.entry}).`, `Use what "${reach.to}" offers in its ${cfg.modules.public[0]}, or an event. If something is missing there, add it to that module's ${cfg.modules.public[0]}.`);
     const bare = path.endsWith('.sql') ? text.replace(/--.*$/, '') : text;
     if (cfg.softDelete && !inUndo(line)) {
-      const del = /\b(?:DELETE\s+FROM|TRUNCATE(?:\s+TABLE)?)\s+(?:ONLY\s+)?((?:["'`[]?\w+["'`\]]?\.)*["'`[]?\w+["'`\]]?)/i.exec(bare);
-      if (del && !matches(unquote(del[1]), cfg.exempt.hardDelete)) push('hard-delete', line, `This permanently deletes rows from "${unquote(del[1])}".`, 'Set deleted_at and deleted_by instead. If rows here are meant to expire, a person adds the table to exempt.hardDelete in .neev/config.json.');
-      else if (!del && /\b(?:deleteMany|delete_all|destroy_all|destroyAll|forceDelete|force_delete|hard_?delete|bulk_?delete)\b\s*[(!.]?|\bprisma\.\w+\.delete\(/i.test(bare)) push('hard-delete-orm', line, 'This ORM call may permanently delete rows.', 'Use the soft-delete helper, or confirm the table is meant to be purged.');
+      const del = HARD_DELETE.exec(bare);
+      if (del) hardDelete(line, unquote(del[1]));
+      else if (/\b(?:deleteMany|delete_all|destroy_all|destroyAll|forceDelete|force_delete|hard_?delete|bulk_?delete)\b\s*[(!.]?|\bprisma\.\w+\.delete\(/i.test(bare)) push('hard-delete-orm', line, 'This ORM call may permanently delete rows.', 'Use the soft-delete helper, or confirm the table is meant to be purged.');
     }
     if (cfg.brand?.length && !matches(path, cfg.paths.notCode)) { const b = cfg.brand.find((n) => n.length > 3 && new RegExp(`(["'\`])(?:(?!\\1).)*(?<![\\w./@-])${n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w./-])|>[^<{]*\\b${n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b[^<{]*<`).test(bare) && !IMPORTS.test(bare)); if (b) push('brand-in-code', line, `The brand name "${b}" is typed into the code.`, 'Read it from the customer\'s brand settings, so a white-label customer sees their own.'); }
     const drop = /\bDROP\s+(TABLE|COLUMN|SCHEMA|DATABASE)\b|\bRENAME\s+(?:COLUMN\b|TO\b)|\bALTER\s+COLUMN\s+\S+\s+(?:SET\s+DATA\s+)?TYPE\b/i.exec(bare) ?? (matches(path, cfg.paths.migrations) ? /\b(?:drop_?column|remove_?column|rename_?column|drop_?table|rename_?table|(?:Remove|Rename)Field|DeleteModel|RenameModel)\b/i.exec(bare) : null);
@@ -159,6 +193,12 @@ export function contentFindings(file, cfg) {
     // Fixed words inside quotes are fine ("Password reset sent"); variables and interpolated values are not.
     const logged = LOGCALL.exec(bare); const args = logged && bare.slice(logged.index + logged[0].length).replace(/"[^"{$]*"|'[^'{$]*'|`[^`$]*`/g, (q, at, all) => (/^\s*:/.test(all.slice(at + q.length)) ? q : ''));
     if (args && SENSITIVE.test(args.replace(/([a-z])([A-Z])/g, '$1_$2'))) push('log-sensitive', line, 'This log line may contain a secret or personal data.', 'Log an ID, or pass the value through the redaction helper.');
+  }
+
+  if (cfg.softDelete && isCode && !isTest) for (const { table, from, to } of splitDeletes(path, code)) {
+    const lines = Array.from({ length: to - from + 1 }, (_, i) => (file.lines ? from + i : added[from + i - 1].line));
+    if (inUndo(lines[0]) || !lines.some((n) => addedLines.has(n)) || lines.some((n) => allowed(file, n, 'hard-delete'))) continue;
+    hardDelete(lines[0], table);
   }
 
   if (!/\.mdx?$/.test(path)) containerFindings(path, added, code, push);
