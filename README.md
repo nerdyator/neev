@@ -96,7 +96,9 @@ Run `neev sync`, then `neev decide`. New decisions, such as backend structure or
 
 ## Tested with
 
-On macOS, each agent was run against a scripted model that tried `git commit --no-verify` in a fresh Neev project. The guard stopped it in Claude Code 2.1.355, Codex 0.179.0, OpenCode 1.19.6 and 2.6.6, and Pi 1.11.0. These tools change their hook formats often, so test again after a major upgrade. Windows is not tested. OpenCode v1 needs 1.18.29 or newer.
+On macOS, each agent was run against a scripted model that tried `git commit --no-verify` in a fresh Neev project. The guard stopped it in Claude Code 2.1.355, Codex 0.179.0, OpenCode 1.19.6 and 2.6.6, and Pi 1.11.0. These tools change their hook formats often, so test again after a major upgrade. OpenCode v1 needs 1.18.29 or newer.
+
+On Windows, CI runs Neev's own test suite with Node 24 and Git for Windows: setup, the checks, the git hooks, coverage, and the guard's decisions when it is called directly. CI does **not** cover the coding agents' own hooks on Windows: no agent has been run there, so do the test in `docs/onboarding.md` once in each agent you use. The guard reads commands as a Unix shell writes them, so PowerShell and cmd forms such as `Set-Content` or `del .neev\check.mjs` can get past it. The git hooks and CI still run.
 
 On Linux, the same five builds then tried to write code while the plan was a draft, and to approve the plan themselves. The guard stopped both in each of them.
 

@@ -13,6 +13,7 @@ import { KICKOFF, changesIn, isApproved, load as loadKickoff, next as nextPhase,
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const git = (args, cwd = ROOT) => execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 256e6, stdio: ['ignore', 'pipe', 'pipe'] });
+const lf = (t) => t?.replace(/\r\n/g, '\n') ?? null; // an editor on Windows may save CRLF, and that is not a change to the text
 const tryGit = (args) => { try { return git(args); } catch { return null; } };
 
 export function loadConfig(root = ROOT) { return JSON.parse(readFileSync(join(root, '.neev/config.json'), 'utf8')); }
@@ -230,7 +231,7 @@ export function briefProblems(now, before, wanted) {
 
 function changeFindings({ files, changed }, cfg, mode, base) {
   const out = []; const push = (check, path, message, fix, line) => out.push({ check, path, line, message, fix });
-  const read = (p) => { try { return readFileSync(join(ROOT, p), 'utf8'); } catch { return ''; } };
+  const read = (p) => { try { return lf(readFileSync(join(ROOT, p), 'utf8')); } catch { return ''; } };
   const source = changed.filter((p) => CODE.test(p) && !OWN.test(p) && !matches(p, cfg.paths.tests) && !matches(p, cfg.paths.migrations) && !matches(p, cfg.paths.notCode));
 
   for (const p of changed) if (/(^|\/)\.env(\.[\w-]+)*$/.test(p) && !/\.(example|sample|template|dist)$/.test(p)) push('env-file', p, 'An environment file is about to be committed.', 'Run `git rm --cached` on it, add it to .gitignore, and rotate anything it contained.');
@@ -256,7 +257,7 @@ function changeFindings({ files, changed }, cfg, mode, base) {
     }
   }
 
-  const plan = loadKickoff(ROOT); const later = mode === 'all' ? null : tryGit(['show', `${mode === 'base' ? (tryGit(['merge-base', base, 'HEAD'])?.trim() || base) : 'HEAD'}:${KICKOFF}`]);
+  const plan = loadKickoff(ROOT); const later = mode === 'all' ? null : lf(tryGit(['show', `${mode === 'base' ? (tryGit(['merge-base', base, 'HEAD'])?.trim() || base) : 'HEAD'}:${KICKOFF}`]));
   if (!plan && later && nextPhase(parseKickoff(later))) push('kickoff', KICKOFF, 'The plan was deleted, but its phases are not finished.', 'Bring it back with `git restore --staged --worktree docs/kickoff.md`. To stop using a plan, a person sets "kickoff" to "off" in .neev/config.json.');
   if (plan) {
     const code = changed.filter((p) => CODE.test(p) && !OWN.test(p) && !/^(?:docs|docker)\//.test(p) && !matches(p, cfg.paths.contract));
@@ -265,7 +266,7 @@ function changeFindings({ files, changed }, cfg, mode, base) {
     const now = read(KICKOFF); if (later && isApproved(parseKickoff(later)) && scopeOf(later) !== scopeOf(now) && changesIn(now) <= changesIn(later)) push('kickoff', KICKOFF, 'The scope changed after the plan was approved, and the change is not recorded.', 'Add a row under "Scope changes": date, what changed, why, effect on the plan, who agreed.');
   }
   for (const p of changed) if (isBrief(p)) {
-    const old = mode === 'all' ? null : tryGit(['show', `${mode === 'base' ? (tryGit(['merge-base', base, 'HEAD'])?.trim() || base) : 'HEAD'}:${p}`]);
+    const old = mode === 'all' ? null : lf(tryGit(['show', `${mode === 'base' ? (tryGit(['merge-base', base, 'HEAD'])?.trim() || base) : 'HEAD'}:${p}`]));
     for (const [message, fix] of briefProblems(read(p), old, cfg.brief ?? [])) push('feature-brief', p, message, fix);
   }
   for (const p of changed) if (/^docs\/decisions\/\d{4}-.*\.md$/.test(p)) {

@@ -31,6 +31,8 @@ const cmd = KNOWN.includes(argv[0]) ? argv.shift() : argv.includes('--help') || 
 const flag = (n) => { const i = argv.indexOf(n); return i >= 0 ? (argv.splice(i, 1), true) : false; };
 const value = (n) => { const i = argv.indexOf(n); if (i < 0) return undefined; const [, v] = argv.splice(i, 2); if (!v) throw new Error(`${n} needs a value.`); return v; };
 const git = (cwd, ...a) => { try { return execFileSync('git', a, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch { return null; } };
+// Windows has no executable bit, so git would record the hooks without one, and git on macOS and Linux skips such hooks. Set it in the index instead.
+const executable = (root, hooks, ...how) => { if (process.platform === 'win32') for (const h of hooks) git(root, 'update-index', ...how, '--chmod=+x', '--', h); };
 const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 const load = (root) => { const p = join(root, '.neev/answers.json'); if (!existsSync(p)) throw new Error('No Neev project here. Run `neev init` first.'); const had = JSON.parse(readFileSync(p, 'utf8'));
   // A question added in a newer Neev is an open decision for an older project, never a silent default.
@@ -102,6 +104,7 @@ async function init() {
   if (top && resolve(top) !== root && git(root, 'rev-parse', '--show-prefix')) console.log(`${ui.yellow('!')} This folder is inside a larger repo, so the git hooks are not on. Run Neev at the repo root instead.`);
   else if (hooks && hooks !== '.githooks') console.log(`${ui.yellow('!')} Git hooks already come from "${hooks}". Add \`node .neev/check.mjs --staged\` to your pre-commit hook there.`);
   else { git(root, 'config', 'core.hooksPath', '.githooks'); console.log(`${ui.green('✓')} Git hooks are on.`); }
+  executable(root, [...res.created, ...res.updated].filter((p) => p.startsWith('.githooks/')), '--add');
 
   if (git(root, 'rev-parse', '--verify', '-q', 'HEAD') !== null) { // existing code: say up front what CI on main will find
     const r = spawnSync(process.execPath, [join(root, '.neev/check.mjs'), '--all', '--json'], { encoding: 'utf8', maxBuffer: 256e6 }); let old = []; try { old = JSON.parse(r.stdout).blocks; } catch { /* reported by the check itself */ }
@@ -160,7 +163,7 @@ function sync(root, a, before = a, force = false) {
     if (record || path.endsWith('.gitkeep') || path === '.neev/config.json') delete files[path];
     if (record && !records.some((f) => f.endsWith(record[1]))) { const id = String(++n).padStart(4, '0'); files[`docs/decisions/${id}${record[1]}`] = { ...file, text: file.text.replace(/^# \d{4}/, `# ${id}`) }; }
   }
-  const res = apply(root, files, { force }); res.kept = res.kept.filter((x) => files[x].how === 'write'); summary(res, false);
+  const res = apply(root, files, { force }); executable(root, Object.keys(files).filter((p) => p.startsWith('.githooks/'))); res.kept = res.kept.filter((x) => files[x].how === 'write'); summary(res, false);
 }
 
 try {
