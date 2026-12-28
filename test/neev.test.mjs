@@ -124,6 +124,11 @@ test('git hooks: failing tests stop the commit; code without a test command fail
   const none = project({}, {}); put(none, 'src/a.ts', 'x\n'); run(none, 'git', ['add', '-A']); const r = run(none, 'git', ['commit', '-m', 'feat: a']); assert.notEqual(r.code, 0); assert.match(r.out, /no test command/);
 });
 
+test('git hooks: committed as executable, also from Windows', () => {
+  const modes = (root) => run(root, 'git', ['ls-files', '-s', '.githooks']).out.trim().split('\n').map((l) => l.slice(0, 6)); const root = project(); assert.deepEqual(modes(root), ['100755', '100755', '100755']);
+  run(root, 'git', ['update-index', '--chmod=-x', '.githooks/pre-commit']); if (process.platform === 'win32') { assert.equal(run(root, 'node', [BIN, 'sync']).code, 0); assert.deepEqual(modes(root), ['100755', '100755', '100755'], 'sync repairs an older project'); }
+});
+
 test('CI mode compares with a base commit', () => {
   const root = project(); const b = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
   put(root, 'src/x.sql', 'DELETE FROM orders;\n'); run(root, 'git', ['add', '-A']); run(root, 'git', ['commit', '--no-verify', '-qm', 'x']); assert.equal(check(root, '--base', b).blocks.length, 1);
@@ -209,6 +214,11 @@ test('brief: a frozen scope changes only with a record', () => {
   put(root, F, brief('Draft')); assert.match(briefs(root).join(), /back to draft/); put(root, F, brief('Live', { admin: 'New report' })); assert.deepEqual(briefs(root), []);
   put(root, F, brief('Building', { in: 'CSV and Excel', row: '| 2026-12-28 | Excel too | Two big customers | Three more days | Asha |\n' })); assert.deepEqual(briefs(root), []); run(root, 'git', ['add', '-A']); assert.equal(run(root, 'git', ['commit', '-m', 'docs: add excel']).code, 0); assert.equal(check(root, '--base', b).blocks.length, 0);
   put(root, F, brief('Building', { in: 'CSV, Excel and PDF', row: '| 2026-12-28 | Excel too | Two big customers | Three more days | Asha |\n' })); assert.match(briefs(root).join(), /not recorded/);
+});
+test('brief: Windows line endings do not change the result', () => {
+  const root = project({ kinds: ['web', 'api'], audiences: ['admin', 'agency'] }); const crlf = (t) => t.replace(/\n/g, '\r\n'); put(root, F, crlf(brief())); assert.deepEqual(briefs(root), []);
+  put(root, F, brief()); run(root, 'git', ['add', '-A']); assert.equal(run(root, 'git', ['commit', '-m', 'docs: freeze export']).code, 0); put(root, F, crlf(brief('Building'))); assert.deepEqual(briefs(root), []);
+  put(root, F, crlf(brief('Building', { in: 'CSV and Excel' }))); assert.match(briefs(root).join(), /not recorded/);
 });
 test('brand name in code is reported only for white label', () => {
   reset(branded); const says = (t, p = 'apps/web/Header.tsx') => { put(branded, p, t + '\n'); put(branded, 'tests/a.test.ts', '1\n'); return ids(check(branded)); };
