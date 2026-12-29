@@ -60,6 +60,9 @@ const BAD = {
   'code in a file that only looks like a test': ['src/latest.ts', 'db.query("DELETE FROM orders")', 'hard-delete'],
   'table with a database and schema prefix': ['db/migrations/12.sql', 'CREATE TABLE app.sales.orders (id int);', 'audit-columns'],
   'truncate': ['src/a.sql', 'TRUNCATE TABLE orders;', 'hard-delete'],
+  'split delete': ['db/migrations/13.sql', 'SELECT 1;\nDELETE -- old rows\n\nFROM\n  orders\nWHERE id = 1;', 'hard-delete'],
+  'split delete in code': ['src/a.ts', 'const files = "src/*";\nawait db.query(`\n  delete\n  from public.orders\n  where id = $1`, [id]); /* x */', 'hard-delete'],
+  'split truncate': ['src/a.sql', 'TRUNCATE\n  TABLE\n  orders;', 'hard-delete'],
   'missing audit columns': ['db/migrations/3.sql', 'CREATE TABLE orders (\n  id uuid primary key,\n  total numeric(10, 2) check (total > 0)\n);', 'audit-columns'],
   'drop column': ['db/migrations/4.sql', 'ALTER TABLE orders DROP COLUMN note;', 'destructive-migration'],
   'rails drop': ['db/migrate/5_x.rb', 'def change\n  remove_column :orders, :note\nend', 'destructive-migration'],
@@ -87,6 +90,12 @@ const FINE = {
   'complete table': ['db/migrations/7.sql', `CREATE TABLE IF NOT EXISTS "public"."orders" (\n id uuid,\n ${AUDIT.split(', ').join(',\n ')}\n);`],
   'camelCase columns': ['db/migrations/8.sql', 'CREATE TABLE "Order" ("id" uuid, "createdAt" t, "createdBy" t, "updatedAt" t, "updatedBy" t, "deletedAt" t, "deletedBy" t, "tenantId" t);'],
   'expiring sessions': ['src/jobs.sql', 'DELETE FROM sessions WHERE expires_at < now();'],
+  'expiring sessions, split': ['src/jobs.sql', 'DELETE\nFROM sessions\nWHERE expires_at < now();\nTRUNCATE TABLE\n  sessions;'],
+  'split delete in a down migration': ['db/migrations/14.sql', '-- +goose Up\nSELECT 1;\n-- +goose Down\nDELETE\nFROM orders;\nTRUNCATE\n  orders;'],
+  'split delete in SQL comments': ['db/migrations/15.sql', '-- DELETE\n-- FROM orders;\n/*\nDELETE\nFROM orders;\n*/\nSELECT 1; -- DELETE\n'],
+  'trigger and grant on truncate': ['db/migrations/16.sql', 'CREATE TRIGGER t BEFORE TRUNCATE\n  ON orders EXECUTE FUNCTION f();\nGRANT SELECT, TRUNCATE\n  ON orders TO app;'],
+  'split delete in prose and comments': ['src/a.tsx', '/* DELETE\nFROM orders */\n// we never delete\n// from orders\nexport const A = () => <p className="truncate\n  flex">You can delete\n  from the list</p>;'],
+  'split delete in a docstring': ['src/a.py', 'def f():\n    """Rows that people delete\n    from orders stay for a year.\n    """'],
   'append-only table': ['db/migrations/9.sql', 'CREATE TABLE audit_events (id uuid, tenant_id uuid, at timestamptz);'],
   'commented SQL': ['db/migrations/10.sql', '-- DELETE FROM orders;\n-- CREATE TABLE x (id int);\nSELECT 1;'],
   'alembic downgrade': ['alembic/versions/1_x.py', 'def upgrade():\n    op.add_column("orders", c)\n\ndef downgrade():\n    op.drop_column("orders", "c")'],
@@ -101,6 +110,23 @@ for (const [name, [path, text]] of Object.entries(FINE)) test(`allows ${name}`, 
 test('an exception needs a reason, and reviewers see it', () => {
   reset(base); put(base, 'src/a.sql', 'DELETE FROM drafts; -- neev:allow hard-delete\n'); assert.equal(check(base).blocks.length, 1);
   put(base, 'src/a.sql', '-- neev:allow hard-delete -- drafts never reach a customer\nDELETE FROM drafts;\n'); const r = check(base); assert.equal(r.blocks.length, 0); assert.equal(r.allows.length, 1);
+});
+
+test('a split hard delete points at the statement and can be allowed or waived', () => {
+  const hits = (r) => r.blocks.filter((f) => f.check === 'hard-delete').map((f) => f.line);
+  reset(base); put(base, 'src/a.sql', 'SELECT 1;\n\nDELETE\nFROM drafts;\nDELETE FROM orders;\nTRUNCATE TABLE\n  carts;\n'); assert.deepEqual(hits(check(base)).sort(), [3, 5, 6]);
+  put(base, 'src/a.sql', '-- neev:allow hard-delete -- drafts never reach a customer\nDELETE\nFROM drafts;\n'); assert.deepEqual(hits(check(base)), []);
+  put(base, 'src/a.sql', 'DELETE\nFROM drafts; -- neev:allow hard-delete -- drafts never reach a customer\n'); assert.deepEqual(hits(check(base)), []);
+  put(base, 'src/a.sql', '-- neev:allow hard-delete\nDELETE\nFROM drafts;\n'); assert.deepEqual(hits(check(base)), [2]);
+  const p = join(base, '.neev/config.json'); const cfg = JSON.parse(readFileSync(p)); writeFileSync(p, JSON.stringify({ ...cfg, waivers: [{ check: 'hard-delete', reason: 'old code', owner: 'Asha', expires: '2999-01-01' }] })); assert.deepEqual(hits(check(base)), []); reset(base);
+});
+
+test('a split hard delete is reported when one of its lines changed, and not when only its neighbours did', () => {
+  const root = project(); const p = 'src/a.sql'; const old = 'SELECT 1;\nDELETE\nFROM orders\nWHERE id = 1;\n';
+  put(root, p, old); run(root, 'git', ['add', '-A']); assert.equal(run(root, 'git', ['commit', '--no-verify', '-qm', 'old']).code, 0);
+  const lines = (text) => { put(root, p, text); run(root, 'git', ['add', '-A']); return check(root, '--staged').blocks.map((f) => [f.check, f.line]); };
+  assert.deepEqual(lines(old.replace('FROM orders', 'FROM invoices')), [['hard-delete', 2]]);
+  assert.deepEqual(lines(old.replace('SELECT 1', 'SELECT 2').replace('id = 1', 'id = 2')), []);
 });
 
 test('waivers work until they expire', () => {
@@ -310,6 +336,11 @@ test('an existing repo is told about old violations', () => {
 });
 
 test('guard stays fast on huge input', () => { const t = Date.now(); evaluate({ command: `git ${'commit push '.repeat(4000)}` }); evaluate({ command: `echo ${'a '.repeat(50000)}` }); assert.ok(Date.now() - t < 1500, `${Date.now() - t} ms`); });
+
+test('the hard-delete check stays fast on huge input', () => {
+  const t = Date.now(); for (const path of ['src/a.sql', 'src/a.ts', 'src/a.py']) for (const x of ['DELETE\n', 'DELETE /* ', 'DELETE -- ', 'DELETE\n--', 'TRUNCATE\n\n', '\\"', "DELETE\n'"]) evaluate({ path, content: x.repeat(20000) });
+  assert.equal(evaluate({ path: 'src/a.sql', content: `${'SELECT 1;\n'.repeat(20000)}DELETE${'\n'.repeat(20000)}FROM orders;` }).block, true); assert.ok(Date.now() - t < 5000, `${Date.now() - t} ms`);
+});
 
 test('init tells the lead what only a person can do', () => { const dir = mkdtempSync(join(tmpdir(), 'neev-')); const r = run(dir, 'node', [BIN, 'init', 'x', '--yes']); assert.match(r.out, /Approve the guard/); assert.match(r.out, /"baseline" CI job required/); });
 
