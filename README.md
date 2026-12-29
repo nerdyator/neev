@@ -106,7 +106,7 @@ The Compose setup was run with Docker 29.10 and Compose 5.8, using stand-ins for
 
 ## Contributing
 
-Run `npm test` and open a pull request. There are no dependencies to install.
+Contributions are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to set up, where things are, and what a pull request needs. There are no dependencies to install.
 
 ## Releasing
 
