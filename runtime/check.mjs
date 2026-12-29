@@ -43,8 +43,9 @@ const LOCK = /(^|\/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lock|poe
 const ALLOW = /neev:allow\s+([a-z-]+)\s*(?:--|—|:)?\s*(.*)$/i;
 /** `neev:allow <check> -- reason` on the same line or the line above. A reason is required. */
 function allowed(file, line, check) {
+  if (!file.lines) file.byLine ??= new Map(file.added.map((a) => [a.line, a.text]));
   for (const n of [line, line - 1]) {
-    const m = ALLOW.exec(file.lines?.[n - 1] ?? file.added.find((a) => a.line === n)?.text ?? '');
+    const m = ALLOW.exec(file.lines?.[n - 1] ?? file.byLine?.get(n) ?? '');
     if (m && m[1].toLowerCase() === check) return m[2].replace(/[*/>#\s-]+$/, '').trim().length >= 8;
   }
   return false;
@@ -66,7 +67,8 @@ const SECRETS = [
 const SENSITIVE = /\b(password|passwd|otp|pin_?code|cvv|card_?number|aadhaar|aadhar|pan_?number|ssn|secret|access_?token|refresh_?token|auth_?token|api_?key|authorization)\b/i;
 const LOGCALL = /\b(console\.(?:log|info|warn|error|debug)|log(?:ger|ging)?\.\w+|slog\.\w+|print(?:ln|f)?|fmt\.Print\w*|Log\.[dviwe]|Timber\.\w+|NSLog|os_log|debugPrint)\s*\(/i;
 
-const stripSqlComments = (s) => s.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' ')).replace(/--[^\n]*/g, (m) => ' '.repeat(m.length));
+// Only the text up to the last "*/" can hold a block comment. Searching past it for each unclosed "/*" is slow on huge files.
+const stripSqlComments = (s, end = s.lastIndexOf('*/') + 2) => (end < 2 ? s : s.slice(0, end).replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' ')) + s.slice(end)).replace(/--[^\n]*/g, (m) => ' '.repeat(m.length));
 const lineAt = (text, i) => text.slice(0, i).split('\n').length;
 const unquote = (s) => s.replace(/["'`[\]]/g, '').split('.').pop();
 const norm = (s) => s.toLowerCase().replace(/_/g, '');
