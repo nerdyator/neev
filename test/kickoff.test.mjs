@@ -94,6 +94,10 @@ test('scope changes after approval must be written down', () => {
   const r = fresh(); answer(r); accept(r); commit(r); swap(r, '- **R5** A buyer gets a WhatsApp', '- **R5** A buyer gets an SMS or a WhatsApp'); assert.match(findings(r).join(), /not recorded/);
   put(r, K, `${get(r, K).trimEnd()}\n| 2026-12-26 | R5 adds SMS | Some buyers have no WhatsApp | One more day | T |\n`); assert.deepEqual(findings(r), []);
 });
+test('saving the plan with Windows line endings is not a scope change', () => {
+  const r = fresh(); answer(r); accept(r); commit(r); const t = get(r, K); put(r, K, `${t.replace(/\n/g, '\r\n')}\r\n`); assert.deepEqual(findings(r), []);
+  put(r, K, t.replace('- **R5** A buyer gets a WhatsApp', '- **R5** A buyer gets an SMS').replace(/\n/g, '\r\n')); assert.match(findings(r).join(), /not recorded/);
+});
 test('projects without a kick-off are not affected', () => {
   const dir = mkdtempSync(join(tmpdir(), 'neev-k-')); assert.equal(run(dir, 'node', [BIN, 'init', 'app', '--yes']).code, 0); const r = join(dir, 'app'); assert.equal(guard(r, { file_path: 'services/api/src/a.ts', content: 'export const a = 1;' }), null);
   const s = run(r, 'node', ['.neev/kickoff.mjs']); assert.equal(s.code, 0); assert.match(s.out, /no docs\/kickoff\.md/);

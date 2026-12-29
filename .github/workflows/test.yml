@@ -8,11 +8,13 @@ permissions:
 jobs:
   test:
     strategy:
+      fail-fast: false # a failure on one system must not hide the others
       matrix:
         os: [ubuntu-latest]
         node: [20, 22, 24]
         include:
           - { os: macos-latest, node: 24 }
+          - { os: windows-latest, node: 24 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
